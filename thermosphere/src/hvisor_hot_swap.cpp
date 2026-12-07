@@ -25,6 +25,7 @@
 #include "cpu/hvisor_cpu_caches.hpp"
 #include "cpu/hvisor_cpu_instructions.hpp"
 #include "cpu/hvisor_cpu_sysreg_general.hpp"
+#include "hvisor_generic_timer.hpp"
 #include "platform/hvisor_platform.hpp"
 #include "traps/hvisor_traps_smc.hpp"
 #include "hvisor_synchronization.hpp"
@@ -51,14 +52,83 @@ namespace ams::hvisor {
         bool g_alternateImageAvailable;
         HotSwapImageHeader g_alternateImageHeader;
         bool g_alternateInstanceRunning;
-        bool g_alternateBootArmed;
+
+        /*
+            Per instance (0: the booted one, 1: the other), what resuming it after the other ran takes: where its last
+            deep sleep resumes, whether its RAM is in its swap file, and what it put into the secure monitor that the
+            other instance overwrites, as the calls that did it: the AES keyslots it loaded (LoadAesKey,
+            LoadPreparedAesKey) and its kernel carveouts (SetKernelCarveoutRegion).
+        */
+        struct RecordedCall {
+            bool valid;
+            u32 smcId;
+            u64 x[8];
+        };
+        struct InstanceState {
+            bool ramSaved;
+            uintptr_t resumeEntrypoint;
+            u64 resumeArgument;
+            RecordedCall keySlots[16];
+            RecordedCall carveouts[2];
+        };
+        InstanceState g_instances[2];
+        constexpr u32 LoadAesKeyFunctionId = 0xC3000008;          // smc #0
+        constexpr u32 LoadPreparedAesKeyFunctionId = 0xC3000011;  // smc #0
+
+        u32 RunningInstance()
+        {
+            return g_alternateInstanceRunning ? 1 : 0;
+        }
+
+        // What the instance put into the secure monitor (keyslots, kernel carveouts), again: once it runs again, from a
+        // call of its on core 3 (the secure monitor panics on user calls from any other core; see HandleSecureMonitorCall)
+        bool g_replayPending;
+
+        void ReplaySecureMonitorCalls(const InstanceState &state)
+        {
+            u32 redone = 0, failed = 0;
+            for (const RecordedCall *calls : {state.carveouts, state.keySlots}) {
+                const size_t count = calls == state.carveouts ? std::size(state.carveouts) : std::size(state.keySlots);
+                for (size_t i = 0; i < count; i++) {
+                    if (!calls[i].valid) {
+                        continue;
+                    }
+                    ExceptionStackFrame frame{};
+                    std::memcpy(frame.x, calls[i].x, sizeof(calls[i].x));
+                    if (calls[i].smcId == 0) {
+                        traps::CallSmc0(&frame);
+                    } else {
+                        traps::CallSmc1(&frame);
+                    }
+                    redone++;
+                    if (frame.x[0] != 0) {
+                        failed++;
+                        DEBUG("EL2: hot swap: smc #%u 0x%lx x1 0x%lx redone: 0x%lx\n", calls[i].smcId, calls[i].x[0], calls[i].x[1], frame.x[0]);
+                    }
+                }
+            }
+            DEBUG("EL2: hot swap: instance %u: %u secure monitor calls redone (%u failed)\n", RunningInstance(), redone, failed);
+        }
+
+        // What happens at the next wake (decided at the deep sleep's start, see OnSystemSuspend)
+        enum class WakeAction { None, StartOther, ResumeOther, ResumeSelf };
+        bool g_swapArmed;
+        // Development aid: the next swap is the running instance's own (see ArmSelfSwap): 0 none, else a SelfSwapMode
+        u32 g_selfSwapMode;
+        bool g_resumeLogPending; // development aid: our log to the SD card once the resumed instance's FS is back
+        bool g_skipReplays;      // development aid: the next resume leaves the secure monitor calls (SelfSwap_ResumeNoReplay)
+        WakeAction g_wakeAction;
+
         u32 g_alternateSmcsLogged;
         u32 g_alternateRandomSmcs;
         u64 g_lastAlternateSmc;             // immediate << 32 | function id
         u64 g_lastAlternateSmcArgument;     // its x1
         bool g_alternateBootWatchdog;
+        // Whether what's watched is a boot from scratch (a resume saves its log once its FS is back instead: the card
+        // can't be brought up before that, see OnWake)
+        bool g_watchingFreshBoot;
         // The other instance's: its log is saved again and again (see SampleAlternateBoot), the latest calls matter
-        constexpr u32 MaxAlternateSmcsLogged = 5000;
+        constexpr u32 MaxAlternateSmcsLogged = 100;
         constexpr u32 MaxColdbootSmcsLogged = 150;
         u64 g_coldbootTraceStartTicks;
         u32 g_coldbootSmcsLogged;
@@ -85,6 +155,11 @@ namespace ams::hvisor {
         {
             return AlternateBootLogSaveSeconds * THERMOSPHERE_GET_SYSREG(cntfrq_el0);
         }
+
+        // When the other instance last called the secure monitor (see HandleSecureMonitorCall); and how long it may be
+        // silent before its log is saved (the watchdog resets the console at AlternateBootWatchdogSeconds)
+        u64 g_lastAlternateSmcTicks;
+        [[maybe_unused]] constexpr u64 AlternateBootSilentSeconds = 20;
 
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
         // Once: our log to the SD card (Horizon stopped meanwhile), before anything resets the console and DRAM with
@@ -130,7 +205,7 @@ namespace ams::hvisor {
 
         // See NoteDeviceWrite: the I2C controllers' packets, one line each (one already among the last few logged on
         // that controller, as polls are: only counted), and the other writes
-        constexpr u32 MaxDeviceWritesLogged = 20000;
+        constexpr u32 MaxDeviceWritesLogged = 100;
         u32 g_deviceWritesLogged;
         constexpr size_t I2cPacketHistory = 4;
         struct I2cPacket {
@@ -146,14 +221,15 @@ namespace ams::hvisor {
         // A core taking no interrupt for this long while the other instance boots: logged when it takes one again
         constexpr u64 InterruptGapMs = 300;
 
-        // The booted instance's coldboot, until its first sleep: our log to the SD card every ColdbootLiveSaveMs of its
-        // first ColdbootLiveSaveEndMs (since power-on), in an area of its own (a boot that hangs shows how far it got)
-        bool g_wokenUp;
-        [[maybe_unused]] u64 g_lastColdbootSave;
-        [[maybe_unused]] constexpr u64 ColdbootLiveSaveMs = 5000, ColdbootLiveSaveEndMs = 120'000;
-
         // Set by FS on its way to sleep, cleared when it wakes up
         constinit std::optional<u64> g_fsSleepResult = {};
+        // Development aid: a watchdog fed by FS's sleep hook messages while a switch is armed (see HandleFsCall); FS
+        // silent for FsSleepHangSeconds: our log to the SD card first (see SampleAlternateBoot)
+        constexpr u32 FsSleepWatchdogSeconds = 30;
+        constexpr u64 FsSleepHangSeconds = 12;
+        constinit bool g_fsSleepWatchdog = false;
+        constinit u64 g_fsLastMessageTicks = 0;
+        constinit bool g_fsHangSaved = false;
 
         // exosphere's secmon::EmummcConfiguration, in HotSwapImageHeader::emummcConfiguration
         struct EmummcConfiguration {
@@ -324,24 +400,151 @@ namespace ams::hvisor {
         return g_alternateInstanceRunning;
     }
 
-    bool HotSwap::ArmAlternateBoot()
+    bool HotSwap::ArmSwap()
     {
-        g_alternateBootArmed = g_alternateImageAvailable && !g_alternateInstanceRunning;
-        DEBUG("EL2: hot swap: the other instance %s at the next wake\n", g_alternateBootArmed ? "starts" : "can't start");
-        return g_alternateBootArmed;
+        const u32 other = 1 - RunningInstance();
+        g_swapArmed = g_alternateImageAvailable && (g_instances[other].ramSaved || other == 1);
+        DEBUG(
+            "EL2: hot swap: instance %u %s at the next sleep\n", other,
+            !g_swapArmed ? "can't come back" : g_instances[other].ramSaved ? "resumes" : "starts from scratch"
+        );
+        return g_swapArmed;
     }
 
-    std::optional<uintptr_t> HotSwap::StartArmedAlternateInstance()
+    bool HotSwap::ArmSelfSwap(SelfSwapMode mode)
     {
-        g_wokenUp = true;
-        if (!g_alternateBootArmed) {
+        g_swapArmed = g_alternateImageAvailable;
+        g_selfSwapMode = g_swapArmed ? mode : 0;
+        constexpr const char *What[] = { "", "saves, restores and resumes", "saves and restores", "saves", "saves, restores and resumes (no replays)" };
+        DEBUG("EL2: hot swap: instance %u %s itself at the next sleep\n", RunningInstance(), g_swapArmed ? What[mode] : "can't save");
+        return g_swapArmed;
+    }
+
+    void HotSwap::OnSystemSuspend(const ExceptionStackFrame *frame)
+    {
+        const u32 running = RunningInstance(), other = 1 - running;
+        InstanceState &state = g_instances[running];
+        state.resumeEntrypoint = frame->ReadRegister(2);
+        state.resumeArgument = frame->ReadRegister(3);
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        platform::LogWakeState("going to sleep", false);
+        if (g_fsSleepWatchdog) {
+            platform::SetWatchdog(0);
+            g_fsSleepWatchdog = false;
+            DEBUG("EL2: hot swap: deep sleep reached, FS sleep watchdog off\n");
+        }
+#endif
+        if (!g_swapArmed) {
+            return;
+        }
+        g_swapArmed = false;
+
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        // The card is ours only if FS dropped its caches of it and powered it down (both instances use it)
+        if (g_fsSleepResult != 0ul) {
+            DEBUG("EL2: hot swap: FS kept the card (%ld), no switch\n", g_fsSleepResult.has_value() ? static_cast<s64>(*g_fsSleepResult) : -1l);
+            platform::StatusScreenNote("FS kept the card: no switch", true);
+            platform::StatusScreenOff();
+            return;
+        }
+        const u32 selfMode = std::exchange(g_selfSwapMode, 0u);
+        const bool self = selfMode != 0;
+        const bool resume = self ? selfMode != SelfSwap_SaveOnly : g_instances[other].ramSaved;
+        const u32 next = self ? running : other;
+        DEBUG(
+            "EL2: hot swap: instance %u goes to sleep (resumes at 0x%lx, x0 0x%lx), instance %u %s (self mode %u)\n", running,
+            state.resumeEntrypoint, state.resumeArgument, next, resume ? "comes back" : "starts from scratch", selfMode
+        );
+        switch (platform::SdCard::SwapRam(running, resume ? std::optional<u32>{next} : std::nullopt)) {
+            case platform::SdCard::SwapResult_Done:
+                state.ramSaved = !self;
+                g_skipReplays = selfMode == SelfSwap_ResumeNoReplay;
+                g_wakeAction = self ? (selfMode == SelfSwap_Resume || selfMode == SelfSwap_ResumeNoReplay ? WakeAction::ResumeSelf : WakeAction::None)
+                                    : resume ? WakeAction::ResumeOther : WakeAction::StartOther;
+                // The swap took long enough for the RTC alarm the sleeping instance set to come due: its interrupt
+                // would wake the console right away, as a background wake, which the next instance does with the
+                // screen off. Cleared, it sleeps until the power button (reading clears the PMIC's interrupts). The
+                // same for the PMC's wake events: latched ones, and the Joy-Cons', which they signal on their rails'
+                // lines (in the dark as well) when the sleep they were told about takes this long
+                if (currentCoreCtx->IsBootCore()) {
+                    platform::ClearPmicWakeInterrupts();
+                } else {
+                    DEBUG("EL2: hot swap: deep sleep on core %u, PMIC wake interrupts left\n", currentCoreCtx->GetCoreId());
+                }
+                platform::QuietenWakeSources();
+                break;
+            case platform::SdCard::SwapResult_NotSaved:
+                DEBUG("EL2: hot swap: no switch, instance %u wakes up as usual\n", running);
+                break;
+            case platform::SdCard::SwapResult_Lost:
+                PANIC("EL2: hot swap: neither instance's RAM came back\n");
+                break;
+        }
+#else
+        static_cast<void>(other);
+#endif
+    }
+
+    std::optional<std::pair<uintptr_t, u64>> HotSwap::OnWake()
+    {
+        const WakeAction action = std::exchange(g_wakeAction, WakeAction::None);
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        platform::LogWakeState(action == WakeAction::None ? "woke" : "woke, swapping", true);
+        platform::RestoreWakeSources();
+#endif
+        if (action == WakeAction::None) {
             return {};
         }
-        g_alternateBootArmed = false;
+
+        if (action == WakeAction::ResumeOther || action == WakeAction::ResumeSelf) {
+            // Where its own deep sleep resumes, with what it put into the secure monitor back first
+            if (action == WakeAction::ResumeOther) {
+                g_alternateInstanceRunning = !g_alternateInstanceRunning;
+            }
+            InstanceState &state = g_instances[RunningInstance()];
+            state.ramSaved = false;
+            g_fsSleepResult.reset();
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+            platform::SdCommandProxy::Reset();
+#endif
+            g_replayPending = !std::exchange(g_skipReplays, false);
+            DEBUG(
+                "EL2: hot swap: instance %u comes back at 0x%lx (x0 0x%lx), its secure monitor calls redone %s\n",
+                RunningInstance(), state.resumeEntrypoint, state.resumeArgument, g_replayPending ? "at its first one" : "NOT"
+            );
+
+            // Watched on its way back as the other's boot is (see SampleAlternateBoot, HandleSecureMonitorCall): a
+            // hang resets the console, our log on the SD card first; so far, there already
+            g_alternateBootWatchdog = true;
+            GenericTimer::SetTimeoutTicks(THERMOSPHERE_GET_SYSREG(cntfrq_el0));
+            g_alternateBootStartTicks = GetTicks();
+            g_alternateLogSaved = false;
+            g_alternateSmcsLogged = 0;
+            g_alternateRandomSmcs = 0;
+            g_lastGicSample = 0;
+            for (u32 core = 0; core < MAX_CORE; core++) {
+                g_lastSample[core] = 0;
+                g_interruptCount[core] = 0;
+                g_lastInterruptTicks[core] = 0;
+            }
+            // Its log to the SD card: once its FS has the card again (see HandleFsCall), or if it isn't up after 60s
+            // (see SampleAlternateBoot); the card can't be brought up from here (its pins and I2C5 are as the wake
+            // left them)
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+            platform::SetWatchdog(AlternateBootWatchdogSeconds);
+#endif
+            g_resumeLogPending = true;
+            g_watchingFreshBoot = false;
+            return std::pair{state.resumeEntrypoint, state.resumeArgument};
+        }
+
         // First: a hang anywhere from here on resets the console (log kept). Something seems to stop the watchdog on
         // the way (a try at its boot went black without a reset): every secure monitor call of its starts it again
         // (see HandleSecureMonitorCall), until something tells us it came up (DisarmAlternateBootWatchdog)
+        g_instances[1] = {};
         g_alternateBootWatchdog = true;
+        g_watchingFreshBoot = true;
+        GenericTimer::SetTimeoutTicks(THERMOSPHERE_GET_SYSREG(cntfrq_el0));
         g_alternateBootStartTicks = GetTicks();
 #if defined(PLATFORM_TEGRA_T210_NINTENDO)
         platform::SetWatchdog(AlternateBootWatchdogSeconds);
@@ -384,7 +587,7 @@ namespace ams::hvisor {
 #endif
         g_fsSleepResult.reset();
         g_alternateInstanceRunning = true;
-        DEBUG("EL2: hot swap: starting the other instance (%u bytes of kernel payload), the one that slept is gone\n", h.payloadSize);
+        DEBUG("EL2: hot swap: starting the other instance from scratch (%u bytes of kernel payload)\n", h.payloadSize);
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
         // The PMC's and the PMIC's power settings the one that slept left for deep sleep, as on coldboot again
         platform::RestoreColdbootPowerState();
@@ -393,7 +596,14 @@ namespace ams::hvisor {
         // So far, to the SD card: if anything resets the console from here on, the next boot shows it
         platform::SdCard::SaveLogFromScratch();
 #endif
-        return HotSwapImageHeader::KernelPayloadAddress;
+        return std::pair{HotSwapImageHeader::KernelPayloadAddress, 0ul};
+    }
+
+    void HotSwap::OnHeartbeat()
+    {
+        if (g_alternateBootWatchdog) {
+            GenericTimer::SetTimeoutTicks(THERMOSPHERE_GET_SYSREG(cntfrq_el0));
+        }
     }
 
     void HotSwap::DisarmAlternateBootWatchdog()
@@ -408,7 +618,7 @@ namespace ams::hvisor {
     void HotSwap::NoteSmcForwarded(const ExceptionStackFrame *frame, u32 smcId, u32 functionId)
     {
         // Not the power calls (PSCI), some of which only return on wake or never (CPU_SUSPEND, CPU_OFF)
-        if (!g_alternateInstanceRunning || (functionId & 0xBFFFFF00) == 0x84000000) {
+        if (!g_alternateBootWatchdog || (functionId & 0xBFFFFF00) == 0x84000000) {
             return;
         }
         SmcInFlight &call = g_smcInFlight[currentCoreCtx->GetCoreId()];
@@ -515,19 +725,22 @@ namespace ams::hvisor {
 
     void HotSwap::SampleAlternateBoot(const ExceptionStackFrame *frame, u32 irqId)
     {
-        if (!g_alternateInstanceRunning || !g_alternateBootWatchdog) {
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
-            const u64 sinceStartMs = GetTicks() * 1000 / THERMOSPHERE_GET_SYSREG(cntfrq_el0);
-            const u64 slot = sinceStartMs / ColdbootLiveSaveMs;
-            if (!g_alternateInstanceRunning && !g_wokenUp && slot != 0 && sinceStartMs < ColdbootLiveSaveEndMs &&
-                __atomic_exchange_n(&g_lastColdbootSave, slot, __ATOMIC_RELAXED) != slot) {
-                DEBUG("EL2: coldboot live log save at %lu ms since power-on\n", sinceStartMs);
-                const u64 result = platform::SdCard::SaveLogLive(0, true);
-                if (result != 0) {
-                    DEBUG("EL2: coldboot live log save failed (%lu)\n", result);
-                }
-            }
+        // Development aid: FS silent for FsSleepHangSeconds on its way to sleep: our log to the SD card (as Horizon has
+        // it), before the watchdog resets the console
+        if (g_fsSleepWatchdog &&
+            (GetTicks() - __atomic_load_n(&g_fsLastMessageTicks, __ATOMIC_RELAXED)) >= FsSleepHangSeconds * THERMOSPHERE_GET_SYSREG(cntfrq_el0) &&
+            !__atomic_exchange_n(&g_fsHangSaved, true, __ATOMIC_ACQ_REL)) {
+            platform::SetWatchdog(60);
+            DEBUG("EL2: hot swap: FS silent for %lus on its way to sleep (core %u, pc 0x%lx), saving our log\n",
+                  FsSleepHangSeconds, currentCoreCtx->GetCoreId(), frame->elr_el2);
+            const u64 saved = platform::SdCard::SaveLogLive();
+            DEBUG("EL2: hot swap: log saved: %lu\n", saved);
+            static_cast<void>(platform::SdCard::SaveLogLive());
+            platform::SetWatchdog(5);
+        }
 #endif
+        if (!g_alternateBootWatchdog) {
             return;
         }
         const u64 frequency = THERMOSPHERE_GET_SYSREG(cntfrq_el0);
@@ -621,7 +834,12 @@ namespace ams::hvisor {
             }
         }
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
-        if (elapsed >= AlternateBootLogSaveTicks()) {
+        // A boot from scratch silent long enough that the watchdog (restarted by its calls) is about to reset the
+        // console: the log first (a call another core makes meanwhile can be later than now)
+        const u64 lastCall = std::max(__atomic_load_n(&g_lastAlternateSmcTicks, __ATOMIC_RELAXED), g_alternateBootStartTicks);
+        if (g_watchingFreshBoot && lastCall < now && now - lastCall >= AlternateBootSilentSeconds * frequency) {
+            SaveAlternateBootLog("made no secure monitor call for a while");
+        } else if (g_watchingFreshBoot && elapsed >= AlternateBootLogSaveTicks()) {
             SaveAlternateBootLog("isn't up after 60s");
         }
 #endif
@@ -629,6 +847,13 @@ namespace ams::hvisor {
 
     bool HotSwap::HandleSecureMonitorCall(ExceptionStackFrame *frame, u32 smcId, u32 functionId)
     {
+        // A resumed instance's first call on core 3 that isn't a power one (PSCI): what it put into the secure monitor,
+        // first. Core 3: the secure monitor takes the user ones (the keyslots) from there only (spl's), else it panics
+        if (g_replayPending && currentCoreCtx->GetCoreId() == 3 && (functionId & 0xBFFFFF00) != 0x84000000 &&
+            __atomic_exchange_n(&g_replayPending, false, __ATOMIC_ACQ_REL)) {
+            DEBUG("EL2: hot swap: redoing its secure monitor calls before smc #%u 0x%08x\n", smcId, functionId);
+            ReplaySecureMonitorCalls(g_instances[RunningInstance()]);
+        }
         // The first ones, to see how far its boot gets, but for the kernel's random numbers and register accesses and
         // the user crypto ones (hundreds of them, early on), only counted, and the log lines (their text is logged);
         // with the time since it started, in ms. Development aid: on coldboot as well (since the first one), to
@@ -637,7 +862,25 @@ namespace ams::hvisor {
         constexpr u32 ReadWriteRegisterFunctionId = 0xC3000008;
         constexpr u32 UserCryptoFunctionId = 0xC3000007;
         constexpr u32 HotSwapLogFunctionId = 0xC6000012;
-        if (!g_alternateInstanceRunning) {
+
+        // What a resume after the other instance ran redoes (see OnWake): the last call for each keyslot, carveout
+        {
+            RecordedCall *slot = nullptr;
+            InstanceState &state = g_instances[RunningInstance()];
+            if (smcId == 0 && (functionId == LoadAesKeyFunctionId || functionId == LoadPreparedAesKeyFunctionId)) {
+                slot = frame->ReadRegister(1) < std::size(state.keySlots) ? &state.keySlots[frame->ReadRegister(1)] : nullptr;
+            } else if (smcId == 1 && functionId == SetKernelCarveoutRegionFunctionId) {
+                slot = frame->ReadRegister(1) < std::size(state.carveouts) ? &state.carveouts[frame->ReadRegister(1)] : nullptr;
+            }
+            if (slot != nullptr) {
+                slot->valid = true;
+                slot->smcId = smcId;
+                std::memcpy(slot->x, frame->x, sizeof(slot->x));
+            }
+        }
+
+        // The booted instance: traced on coldboot only, but when it resumes (watched, see OnWake)
+        if (!g_alternateInstanceRunning && !g_alternateBootWatchdog) {
             if (!currentCoreCtx->IsColdboot()) {
                 return false;
             }
@@ -663,6 +906,7 @@ namespace ams::hvisor {
         // Not forever: a boot that keeps calling us but never comes up (black screen, no USB) gets reset as well
         if (g_alternateBootWatchdog && GetTicks() - g_alternateBootStartTicks < AlternateBootMaxTicks()) {
             platform::SetWatchdog(AlternateBootWatchdogSeconds);
+            __atomic_store_n(&g_lastAlternateSmcTicks, GetTicks(), __ATOMIC_RELAXED);
         }
 #endif
 
@@ -704,6 +948,10 @@ namespace ams::hvisor {
         }
 #endif
 
+        // From here on, what only the other instance gets answered
+        if (!g_alternateInstanceRunning) {
+            return false;
+        }
         EmummcConfiguration cfg;
         std::memcpy(&cfg, g_alternateImageHeader.emummcConfiguration, sizeof(cfg));
         const bool emummcActive = cfg.type != 0;
@@ -740,10 +988,23 @@ namespace ams::hvisor {
             case FsSleepFunctionId:
                 g_fsSleepResult = frame->ReadRegister(1);
                 DebugLog("EL2: hot swap: FS on its way to sleep, result 0x%lx\n", *g_fsSleepResult);
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+                if (g_swapArmed) {
+                    char text[64];
+                    std::sprintf(text, "FS: card %s (0x%lx)", *g_fsSleepResult == 0 ? "released" : "KEPT", *g_fsSleepResult);
+                    platform::StatusScreenNote(text, *g_fsSleepResult != 0);
+                }
+#endif
                 break;
             case FsWakeFunctionId:
                 g_fsSleepResult.reset();
                 DebugLog("EL2: hot swap: FS woke up, result 0x%lx\n", frame->ReadRegister(1));
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+                // A resumed instance: how its wake went, to the SD card now that its FS has the card again
+                if (std::exchange(g_resumeLogPending, false)) {
+                    DebugLog("EL2: hot swap: saving the resume's log: %lu\n", platform::SdCard::SaveLogLive());
+                }
+#endif
                 break;
             case LogFunctionId: {
                 char text[6 * sizeof(u64) + 1] = {};
@@ -752,6 +1013,14 @@ namespace ams::hvisor {
                     std::memcpy(text + i * sizeof(u64), &chunk, sizeof(u64));
                 }
                 DebugLog("[FS] %s\n", text);
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+                if (g_swapArmed) {
+                    // Development aid: FS stuck on its way to sleep: see SampleAlternateBoot
+                    __atomic_store_n(&g_fsLastMessageTicks, GetTicks(), __ATOMIC_RELAXED);
+                    platform::SetWatchdog(FsSleepWatchdogSeconds);
+                    g_fsSleepWatchdog = true;
+                }
+#endif
                 break;
             }
             default:

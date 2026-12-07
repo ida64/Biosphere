@@ -17,6 +17,7 @@
 #include "hvisor_generic_timer.hpp"
 #include "hvisor_irq_manager.hpp"
 #include "hvisor_core_context.hpp"
+#include "hvisor_hot_swap.hpp"
 
 #include "cpu/hvisor_cpu_interrupt_mask_guard.hpp"
 #include "cpu/hvisor_cpu_instructions.hpp"
@@ -43,8 +44,9 @@ namespace ams::hvisor {
             return std::nullopt;
         }
 
-        // Mask the timer interrupt until reprogrammed
+        // Mask the timer interrupt until reprogrammed (which hot swap's watch does: see there)
         Configure(false, false);
+        HotSwap::OnHeartbeat();
 
         return false;
     }

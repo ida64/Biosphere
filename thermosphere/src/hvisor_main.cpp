@@ -261,11 +261,12 @@ namespace ams::hvisor {
             platform::SdCard::LogHardwareState(CoreContext::IsColdboot() ? "coldboot" : "wake");
 #endif
 
-            // Hot swap, development aid (see HotSwap::ArmAlternateBoot): the other instance starts here, as on coldboot
+            // Hot swap (see HotSwap::OnWake): the other instance, where its own deep sleep resumes or, the first time,
+            // as on coldboot
             if (!CoreContext::IsColdboot()) {
-                if (const auto entrypoint = HotSwap::StartArmedAlternateInstance(); entrypoint.has_value()) {
-                    currentCoreCtx->SetKernelEntrypoint(*entrypoint);
-                    currentCoreCtx->SetKernelArgument(0);
+                if (const auto entry = HotSwap::OnWake(); entry.has_value()) {
+                    currentCoreCtx->SetKernelEntrypoint(entry->first);
+                    currentCoreCtx->SetKernelArgument(entry->second);
                 }
             }
         } else {

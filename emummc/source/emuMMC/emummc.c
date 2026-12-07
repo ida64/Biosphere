@@ -296,10 +296,9 @@ uint64_t sdmmc_hotswap_sleep(bool fs_device_active)
 
     if (fs_device_active)
     {
+        // Returns nothing (FS's own Deactivate tail-calls it, its callers don't look at w0)
         sdmmc_accessor_t *_this = sdmmc_accessor_get(FS_SDMMC_SD);
-        uint64_t rc = _this->vtab->sdmmc_accessor_controller_close(_this);
-        if (rc != 0 && reason == HOTSWAP_SLEEP_OK)
-            reason = HOTSWAP_CODE(HOTSWAP_SLEEP_DEACTIVATE_FAILED, rc);
+        _this->vtab->sdmmc_accessor_controller_close(_this);
     }
     else if (storageSDinitialized)
     {

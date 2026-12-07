@@ -212,12 +212,17 @@ namespace ams::hvisor::traps {
         //    of the primary guest's RAM; its result.
         //  - 65108 + N, N up to 7 (SD_SELFTEST builds): the SD sleep entry test's stage from the next deep sleep on
         //    (see SdCard::RunSleepEntryTest; 0: off, as on boot); the stage set.
-        //  - 65116 (SD_SELFTEST builds): the other instance starts at the next wake, this one is lost (see
-        //    HotSwap::ArmAlternateBoot); 1 if it will.
+        //  - 65116 (SD_SELFTEST builds): the instances switch at the next deep sleep (see HotSwap::ArmSwap); 1 if they will.
         //  - 65117 (SD_SELFTEST builds): the watchdog resets the console in 10s (see platform::SetWatchdog); 0.
         //  - 65118 (SD_SELFTEST builds): the other instance is up (see HotSwap::DisarmAlternateBootWatchdog); 0.
         //  - 65119, 65120 (SD_SELFTEST builds): the saved log of the other instance's boot, of the booted instance's
         //    coldboot, into our log (see SdCard::DumpSavedLog); its result.
+        //  - 65121 (SD_SELFTEST builds, Tegra): the hot swap status screen up for 5s and off again, over Horizon's
+        //    display (left off afterwards: a sleep and wake brings it back); 0.
+        //  - 65122 (SD_SELFTEST builds, Tegra): what the primary guest's RAM holds (zero, uniform pages; how well
+        //    it compresses), into our log (see SdCard::RunRamContentProbe); its result.
+        //  - 65123, 65124, 65125 (SD_SELFTEST builds): the next deep sleep saves the running instance, then restores
+        //    and resumes it, restores it, or only that (see HotSwap::ArmSelfSwap); 1 if it will.
         constexpr u32 getConfigUserFunctionId   = 0xC3000002; // smc #0
         constexpr u32 getConfigKernelFunctionId = 0xC3000004; // smc #1
         constexpr u64 hypervisorInfoConfigItem  = 65100;
@@ -234,6 +239,9 @@ namespace ams::hvisor::traps {
         [[maybe_unused]] constexpr u64 alternateUpConfigItem = 65118;
         [[maybe_unused]] constexpr u64 dumpAlternateLogConfigItem = 65119;
         [[maybe_unused]] constexpr u64 dumpColdbootLogConfigItem = 65120;
+        [[maybe_unused]] constexpr u64 statusScreenTestConfigItem = 65121;
+        [[maybe_unused]] constexpr u64 ramContentProbeConfigItem = 65122;
+        [[maybe_unused]] constexpr u64 selfSwapConfigItem = 65123;
         constexpr u64 invalidArgumentResult     = 2;
         if ((smcId == 0 && funcId == getConfigUserFunctionId) || (smcId == 1 && funcId == getConfigKernelFunctionId)) {
             const u64 item = frame->x[1];
@@ -265,7 +273,7 @@ namespace ams::hvisor::traps {
                 frame->x[1] = platform::SdCard::SetSleepEntryTestStage(static_cast<u32>(item - sleepEntryTestStageConfigItem));
             } else if (item == alternateBootConfigItem) {
                 frame->x[0] = 0;
-                frame->x[1] = HotSwap::ArmAlternateBoot() ? 1 : 0;
+                frame->x[1] = HotSwap::ArmSwap() ? 1 : 0;
             } else if (item == watchdogTestConfigItem) {
                 DEBUG("EL2: watchdog test: the console resets in 10s\n");
                 platform::SetWatchdog(10);
@@ -278,6 +286,21 @@ namespace ams::hvisor::traps {
             } else if (item == dumpAlternateLogConfigItem || item == dumpColdbootLogConfigItem) {
                 frame->x[0] = 0;
                 frame->x[1] = platform::SdCard::DumpSavedLog(item == dumpColdbootLogConfigItem);
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+            } else if (item == statusScreenTestConfigItem) {
+                platform::StatusScreenNote("Status screen test");
+                platform::StatusScreenNote("Off again in 5s");
+                util::WaitMicroSeconds(5'000'000);
+                platform::StatusScreenOff();
+                frame->x[0] = 0;
+                frame->x[1] = 0;
+#endif
+            } else if (item == ramContentProbeConfigItem) {
+                frame->x[0] = 0;
+                frame->x[1] = platform::SdCard::RunRamContentProbe();
+            } else if (item >= selfSwapConfigItem && item <= selfSwapConfigItem + 3) {
+                frame->x[0] = 0;
+                frame->x[1] = HotSwap::ArmSelfSwap(static_cast<HotSwap::SelfSwapMode>(HotSwap::SelfSwap_Resume + (item - selfSwapConfigItem))) ? 1 : 0;
 #endif
             } else if (item >= logChunkConfigItems && item < 2 * logChunkConfigItems) {
                 const auto chunk = DebugLogReadChunk(item - logChunkConfigItems);
@@ -298,12 +321,13 @@ namespace ams::hvisor::traps {
         switch (funcId) {
             case 0xC4000001: {
                 // CPU_SUSPEND
-#if THERMOSPHERE_SD_SELFTEST == 1
                 // Power level 2 (the system's): deep sleep, all of Horizon's devices put to sleep, this core the last one
                 if (((frame->ReadRegister(1) >> 24) & 3) == 2) {
+#if THERMOSPHERE_SD_SELFTEST == 1
                     platform::SdCard::RunSleepEntryTest();
-                }
 #endif
+                    HotSwap::OnSystemSuspend(frame);
+                }
                 CpuSuspendHook(frame, 2);
                 break;
             }

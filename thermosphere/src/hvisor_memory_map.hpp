@@ -118,6 +118,11 @@ namespace ams::hvisor {
             static void MapIdentityBlock(uintptr_t pa, bool cacheable = false);
             static void UnmapIdentityBlock(uintptr_t pa);
 
+            // The same, the 1GB block containing pa at va instead (1GB-aligned, below the recursive mapping): a second
+            // view of memory already identity-mapped with other attributes, for the CPU only.
+            static void MapAliasBlock(uintptr_t va, uintptr_t pa, bool cacheable);
+            static void UnmapAliasBlock(uintptr_t va);
+
         public:
             constexpr MemoryMap() = delete;
     };

@@ -84,6 +84,20 @@ namespace ams::hvisor::platform {
     void ClearPmicWakeInterrupts();
 
     /*
+        Tegra (Nintendo) only. Development aid: the PMC's wake sources (status, mask, level) logged, and with pmic (boot
+        core, I2C5 not in use) the PMIC's interrupt registers that reading doesn't clear. See hvisor_sd_card.cpp.
+    */
+    void LogWakeState(const char *when, bool pmic);
+
+    /*
+        Tegra (Nintendo) only. For a deep sleep whose entry took long (hot swap): the wake events the PMC latched
+        meanwhile cleared, and only the power button left to wake it (Joy-Cons and Bluetooth, told about the sleep,
+        wake it in the dark otherwise); RestoreWakeSources, on the wake, puts Horizon's wake sources back.
+    */
+    void QuietenWakeSources();
+    void RestoreWakeSources();
+
+    /*
         Tegra (Nintendo) only, boot core. Every pin's pinmux and pad configuration and the GPIO controllers' configuration,
         as the boot chain leaves them (saved on coldboot, before Horizon starts), and put back for a Horizon instance
         starting from scratch on a wake (see HotSwap): the one that slept left them in its sleep configuration (parked,
@@ -107,5 +121,14 @@ namespace ams::hvisor::platform {
     // Tegra (Nintendo) only, boot core, development aid: the clock and reset controller's and the PMC's registers that
     // differ from what the boot chain left (saved with the pins), logged
     void LogDeviceRegistersDiff();
+
+    /*
+        Tegra (Nintendo) only, development aid: the hot swap status screen (see hvisor_sd_card.cpp), from a trap of
+        Horizon's on its way to sleep. StatusScreenNote: brings the display up if it isn't (the hypervisor's own
+        framebuffer), then adds a line (red if problem). StatusScreenOff: the display off again, as Horizon's sleep left
+        it (for a sleep that doesn't switch; a switch turns it off itself).
+    */
+    void StatusScreenNote(const char *text, bool problem = false);
+    void StatusScreenOff();
 
 }

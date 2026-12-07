@@ -989,8 +989,9 @@ namespace ams::nxboot {
             u64 dma_window_size;
             u64 alternate_area_size;
             u64 alternate_image_address;
+            u64 stash_size;
         };
-        static_assert(sizeof(HypervisorBootInfo) == 0x60);
+        static_assert(sizeof(HypervisorBootInfo) == 0x68);
 
         const u8 *LoadHypervisor(s64 *out_size) {
             const auto &external_package = GetExternalPackage();
@@ -1016,8 +1017,10 @@ namespace ams::nxboot {
             return image;
         }
 
-        /* Room for the other Horizon instance's kernel and initial processes, with hot swap (see fusee_setup_horizon.cpp) */
+        /* Room for the other Horizon instance's kernel and initial processes, with hot swap (see fusee_setup_horizon.cpp), */
+        /* and for the instances' RAM images while they're asleep (the stash, taken from both instances' application pool) */
         constexpr u64 HotSwapAreaSize = 16_MB;
+        constexpr u64 HotSwapStashSize = 960_MB;
         constinit bool g_hot_swap_enabled = false;
 
         /* The hypervisor's boot information, in the package2 we built (see RebuildPackage2) */
@@ -1025,19 +1028,20 @@ namespace ams::nxboot {
 
         /* The hypervisor needs memory we set aside for it (requiredMemorySize) and its other guests, at the top of */
         /* DRAM. A hypervisor which runs from fixed addresses and has no other guest needs none. Layout: the */
-        /* hypervisor, the secondary guests' RAM, the other Horizon instance's area, then the DMA window, the one */
-        /* part devices may reach (see thermosphere's hvisor_boot_info.hpp). */
+        /* hypervisor, the secondary guests' RAM, the other Horizon instance's area, the stash, then the DMA window, */
+        /* the one part devices may reach (see thermosphere's hvisor_boot_info.hpp). */
         void ComputeHypervisorMemoryReservation(HypervisorBootInfo *boot_info) {
             if (boot_info->required_memory_size == 0 && boot_info->num_guests <= 1) {
                 return;
             }
 
             boot_info->alternate_area_size = g_hot_swap_enabled ? HotSwapAreaSize : 0;
+            boot_info->stash_size          = g_hot_swap_enabled ? HotSwapStashSize : 0;
 
             const u64 dram_size = static_cast<u64>(reg::Read(secmon::MemoryRegionPhysicalDeviceMemoryController.GetAddress() + MC_EMEM_CFG) & 0x3FFF) << 20;
             const u64 dram_end  = secmon::MemoryRegionDram.GetAddress() + dram_size;
             const u64 needed    = boot_info->required_memory_size + (boot_info->num_guests - 1) * boot_info->secondary_guest_memory_size +
-                                  boot_info->alternate_area_size + boot_info->dma_window_size;
+                                  boot_info->alternate_area_size + boot_info->stash_size + boot_info->dma_window_size;
             const u64 reserved_size    = util::AlignUp(needed, 2_MB);
             const u64 reserved_address = dram_end - reserved_size;
             if (reserved_size >= dram_size || (reserved_address & ~(1_GB - 1)) != ((dram_end - 1) & ~(1_GB - 1)) ||

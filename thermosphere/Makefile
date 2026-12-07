@@ -48,7 +48,7 @@ PLATFORM_DEFINES	:= -DPLATFORM_TEGRA -DPLATFORM_TEGRA_T210_NINTENDO -DMAX_CORE=4
 DEBUGGER			?= 0
 BREAK_ON_BOOT		?= 0
 # Devices can't reach the memory set aside for us but its last part, the DMA window (see src/hvisor_boot_info.hpp)
-DMA_WINDOW_SIZE		?= 0x200000
+DMA_WINDOW_SIZE		?= 0x800000
 
 # Atmosphère's SD card driver, as fusee and exosphere use it (see src/platform/tegra/hvisor_sd_card.hpp): only
 # what the SD card port needs. Its MMC and game card ports, and what Horizon needs (pcv, card detection), are left out.

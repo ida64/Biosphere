@@ -43,24 +43,44 @@ namespace ams::hvisor {
             static bool IsAlternateInstanceRunning();
 
             /*
-                Development aid, until the instances' RAM is saved and restored around their switch: the other instance
-                starts from scratch at the next wake, the one now running is lost (it needs a reboot to come back).
-                ArmAlternateBoot: from the primary guest (a configuration item, see hvisor_traps_smc.cpp); returns
-                whether it will happen (an image is available, the other instance isn't running already).
-                StartArmedAlternateInstance: boot core, on wake, before the primary guest resumes; if armed, puts the
-                other instance's kernel in place, as the secure monitor does on coldboot, and returns its entrypoint
-                (to enter at EL1 with x0 = 0, as on coldboot); otherwise nothing. Under a watchdog (30s, restarted by
-                each of its secure monitor calls for its first 90s) until DisarmAlternateBootWatchdog (a configuration
-                item, once it's seen up): a hang, or not coming up, resets the console.
+                The switch, through a deep sleep. ArmSwap: from the primary guest (a configuration item, see
+                hvisor_traps_smc.cpp); returns whether it will happen (an image is available, and the other instance
+                either has its RAM saved or is the other one, which can start from scratch).
+                OnSystemSuspend: the last core, from the primary guest's CPU_SUSPEND at power level 2 (deep sleep),
+                before it goes on: notes where the instance resumes; if armed (and FS left the card to us, see
+                FsSleep), its RAM goes to its swap file and the other's comes back (see platform::SdCard::SwapRam).
+                OnWake: boot core, on wake, before the primary guest resumes: if the switch happened, the other
+                instance's entrypoint and argument (x0), at EL1: where its own deep sleep resumes (the secure monitor
+                calls it kept for it redone first), or, the first time, its kernel put in place as the secure monitor
+                does on coldboot (x0 = 0). Otherwise nothing.
+                A start from scratch is under a watchdog (30s, restarted by each of its secure monitor calls for its
+                first 90s) until DisarmAlternateBootWatchdog (a configuration item, once it's seen up): a hang, or not
+                coming up, resets the console.
             */
-            static bool ArmAlternateBoot();
-            static std::optional<uintptr_t> StartArmedAlternateInstance();
+            static bool ArmSwap();
+            /*
+                Development aid, to see which part of a switch back breaks the wake, without the other instance in
+                between: the next deep sleep saves the running instance's RAM into its swap file and
+                    - SelfSwap_Resume: restores it from there and wakes it the way a switch back to it does (secure
+                      monitor calls redone, its resume entry given);
+                    - SelfSwap_Restore: restores it, and it wakes up as usual;
+                    - SelfSwap_SaveOnly: that's all, it wakes up as usual.
+            */
+            //  - SelfSwap_ResumeNoReplay: as SelfSwap_Resume, the secure monitor calls left as they are.
+            enum SelfSwapMode : u32 { SelfSwap_Resume = 1, SelfSwap_Restore = 2, SelfSwap_SaveOnly = 3, SelfSwap_ResumeNoReplay = 4 };
+            static bool ArmSelfSwap(SelfSwapMode mode);
+            static void OnSystemSuspend(const ExceptionStackFrame *frame);
+            static std::optional<std::pair<uintptr_t, u64>> OnWake();
             static void DisarmAlternateBootWatchdog();
 
             // Any core, on every interrupt the hypervisor takes (acknowledged), with the interrupted guest's frame:
             // while the other instance's boot is watched, where each core of it is and how many interrupts it took
             // (logged every 10s), and our log to the SD card if it's not up after 25s
             static void SampleAlternateBoot(const ExceptionStackFrame *frame, u32 irqId);
+
+            // The hypervisor timer's interrupt (its own handler, on its core): while an instance's boot or resume is
+            // watched, again in a second, so that SampleAlternateBoot runs even when its cores take no interrupt
+            static void OnHeartbeat();
 
             // Around every secure monitor call the primary guest makes that we pass on (on its core, the guest's frame):
             // while the other instance's boot is watched, a call the secure monitor never returns from (it stops on

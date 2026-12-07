@@ -63,6 +63,7 @@ _ZN3ams6hvisor8bootInfoE:
     .quad   THERMOSPHERE_DMA_WINDOW_SIZE    // dmaWindowSize
     .quad   0                               // alternateAreaSize
     .quad   0                               // alternateImageAddress
+    .quad   0                               // stashSize
 
 _start1:
     mov     x19, #1

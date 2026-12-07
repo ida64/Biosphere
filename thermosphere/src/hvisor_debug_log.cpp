@@ -44,7 +44,7 @@ namespace ams::hvisor {
         constinit TransportInterface *g_debugLogTransportInterface = nullptr;
 #endif
 
-        constexpr size_t LogRingSize = 0x20000; // what fits with the image (see linker.ld)
+        constexpr size_t LogRingSize = 0x18000; // what fits with the image (see linker.ld)
         static_assert(LogRingSize % DebugLogChunkSize == 0, "a chunk must never be split");
 
         constinit Spinlock g_logRingLock{};
@@ -126,10 +126,10 @@ namespace ams::hvisor {
 #endif
     }
 
-    // NOTE: the formatted string must fit in the buffer, our vsprintf doesn't bound its output.
+    // NOTE: the formatted string must fit in the buffer (an overflow corrupts the stack), our vsprintf doesn't bound its output.
     int DebugLog(const char *fmt, ...)
     {
-        char buf[256];
+        char buf[512];
         va_list args;
         va_start(args, fmt);
         int res = vsprintf(buf, fmt, args);

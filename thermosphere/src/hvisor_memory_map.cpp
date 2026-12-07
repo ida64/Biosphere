@@ -256,4 +256,24 @@ namespace ams::hvisor {
         dsb();
         isb();
     }
+
+    void MemoryMap::MapAliasBlock(uintptr_t va, uintptr_t pa, bool cacheable)
+    {
+        using namespace cpu;
+        using Builder = MmuTableBuilder<1, addressSpaceSize, true>;
+        const u64 attribs = MMU_XN | MMU_INNER_SHAREABLE | MMU_ATTRINDX(cacheable ? Memtype_Normal : Memtype_Normal_Uncacheable);
+
+        ENSURE((va & (Builder::blockSize - 1)) == 0 && va < selfL2VaRange);
+        pa &= ~(Builder::blockSize - 1);
+
+        Builder{reinterpret_cast<u64 *>(ttblVa)}.MapBlock(va, pa, attribs);
+        TlbInvalidateEl2Local();
+        dsb();
+        isb();
+    }
+
+    void MemoryMap::UnmapAliasBlock(uintptr_t va)
+    {
+        UnmapIdentityBlock(va);
+    }
 }

@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <sdmmc/impl/sdmmc_timer.hpp>
 #include "hvisor_sd_command_proxy.hpp"
+#include "hvisor_tegra_display_registers.hpp"
 #include "hvisor_platform_tegra.hpp"
 #include "../../hvisor_boot_info.hpp"
 #include "../../hvisor_core_context.hpp"
@@ -1004,12 +1005,103 @@ namespace ams::hvisor::platform {
         };
         const int onOffIrq = read(Max77620Address, OnOffIrq), nvErc = read(Max77620Address, NvErc);
         const int powerStatus = read(Max77620Address, PowerStatus);
+        // The RTC's registers are read from a buffer, which a read buffer update (RTCUPDATE0.RBUDR) refreshes first, as
+        // Horizon's boot does (a stale one read clears nothing: its interrupt stays up)
+        constexpr u8 RtcUpdate0 = 0x04, RtcReadBufferUpdate = 0x10, IrqTop = 0x05;
+        const bool updated = sdmmc::impl::i2c_impl::Send(sdmmc::impl::i2c_impl::Port_5, Max77620RtcAddress, RtcUpdate0, &RtcReadBufferUpdate, 1);
+        util::WaitMicroSeconds(16'000);
         const int rtcInt = read(Max77620RtcAddress, RtcInt), rtcIntMask = read(Max77620RtcAddress, RtcIntMask);
+        const int irqTop = read(Max77620Address, IrqTop);
         DEBUG(
-            "EL2: PMIC wake interrupts cleared: on/off irq 0x%x, nverc 0x%x, power status 0x%x, RTC int 0x%x mask 0x%x (-1: unread)\n",
-            onOffIrq, nvErc, powerStatus, rtcInt, rtcIntMask
+            "EL2: PMIC wake interrupts cleared: on/off irq 0x%x, nverc 0x%x, power status 0x%x, RTC int 0x%x mask 0x%x (update %d), "
+            "irq top now 0x%x (-1: unread)\n", onOffIrq, nvErc, powerStatus, rtcInt, rtcIntMask, updated, irqTop
         );
 
+        SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, true);
+        reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5, sourceI2c5);
+        SetCarBit(CLK_RST_CONTROLLER_CLK_ENB_H_SET, CLK_RST_CONTROLLER_CLK_ENB_H_CLR, CarI2c5Bit, (enbH & CarI2c5Bit) != 0);
+        SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, (rstH & CarI2c5Bit) != 0);
+        reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H);
+    }
+
+    namespace {
+
+        // Horizon's wake masks while a deep sleep after a swap has only the power button (see QuietenWakeSources)
+        std::optional<std::array<u32, 2>> g_savedWakeMasks;
+
+    }
+
+    void QuietenWakeSources()
+    {
+        // Write 1 to clear
+        const auto clear = [](u32 offset) -> u32 {
+            const u32 status = sd_card_glue::AccessSecureRegister(PmcBase + offset).value_or(0);
+            if (status != 0) {
+                sd_card_glue::AccessSecureRegister(PmcBase + offset, 0xFFFFFFFFu, status);
+            }
+            return status;
+        };
+        const u32 status = clear(APBDEV_PMC_WAKE_STATUS), status2 = clear(APBDEV_PMC_WAKE2_STATUS);
+
+        // Only the PMIC's line (wake event 51: the power button; its RTC alarm cleared, see ClearPmicWakeInterrupts):
+        // the Joy-Cons and the Bluetooth chip, told about the sleep, signal once it takes this long to come, which
+        // wakes the console in the dark. Horizon's masks back on wake (see RestoreWakeSources)
+        constexpr u32 PwrIntNWake2 = BIT(51 - 32);
+        g_savedWakeMasks = {
+            sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_WAKE_MASK).value_or(0),
+            sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_WAKE2_MASK).value_or(0),
+        };
+        sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_WAKE_MASK, 0xFFFFFFFFu, 0);
+        sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_WAKE2_MASK, 0xFFFFFFFFu, (*g_savedWakeMasks)[1] & PwrIntNWake2);
+        DEBUG(
+            "EL2: PMC wake status cleared: 0x%08x/0x%08x; wake masks 0x%08x/0x%08x now 0x%08x/0x%08x\n", status, status2,
+            (*g_savedWakeMasks)[0], (*g_savedWakeMasks)[1], sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_WAKE_MASK).value_or(~0u),
+            sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_WAKE2_MASK).value_or(~0u)
+        );
+    }
+
+    void RestoreWakeSources()
+    {
+        if (g_savedWakeMasks.has_value()) {
+            sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_WAKE_MASK, 0xFFFFFFFFu, (*g_savedWakeMasks)[0]);
+            sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_WAKE2_MASK, 0xFFFFFFFFu, (*g_savedWakeMasks)[1]);
+            g_savedWakeMasks.reset();
+        }
+    }
+
+    void LogWakeState(const char *when, bool pmic)
+    {
+        const auto pmc = [](u32 offset) { return sd_card_glue::AccessSecureRegister(PmcBase + offset).value_or(~0u); };
+        DEBUG(
+            "EL2: wake state (%s): PMC wake status 0x%08x/0x%08x mask 0x%08x/0x%08x level 0x%08x/0x%08x auto 0x%08x/0x%08x\n", when,
+            pmc(APBDEV_PMC_WAKE_STATUS), pmc(APBDEV_PMC_WAKE2_STATUS), pmc(APBDEV_PMC_WAKE_MASK), pmc(APBDEV_PMC_WAKE2_MASK),
+            pmc(APBDEV_PMC_WAKE_LVL), pmc(APBDEV_PMC_WAKE2_LVL), pmc(APBDEV_PMC_AUTO_WAKE_LVL_MASK), pmc(APBDEV_PMC_AUTO_WAKE2_LVL_MASK)
+        );
+        if (!pmic) {
+            return;
+        }
+
+        // The PMIC's registers that reading doesn't clear (its interrupt ones would be gone for Horizon): I2C5 as in
+        // ClearPmicWakeInterrupts, as found afterwards
+        constexpr u8 IrqTop = 0x05, IrqTopMask = 0x0D, NvErc = 0x0C, OnOffIrqMask = 0x12, OnOffStatus = 0x15;
+        const uintptr_t car = Car();
+        const u32 rstH = reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H), enbH = reg::Read(car + CLK_RST_CONTROLLER_CLK_OUT_ENB_H);
+        const u32 sourceI2c5 = reg::Read(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5);
+        sd_card_glue::ResetDriverState();
+        EnableI2c5();
+        constexpr uintptr_t I2c5PhysicalAddress = 0x7000D000;
+        sdmmc::impl::i2c_impl::SetRegisterAddress(sdmmc::impl::i2c_impl::Port_5, dd::QueryIoMapping(I2c5PhysicalAddress, 0x1000));
+        sdmmc::impl::i2c_impl::Initialize(sdmmc::impl::i2c_impl::Port_5);
+        const auto read = [](u8 reg) -> int {
+            u8 value = 0;
+            return sdmmc::impl::i2c_impl::Query(&value, 1, sdmmc::impl::i2c_impl::Port_5, Max77620Address, reg) ? value : -1;
+        };
+        const int irqTop = read(IrqTop), irqTopMask = read(IrqTopMask), nvErc = read(NvErc);
+        const int onOffIrqMask = read(OnOffIrqMask), onOffStatus = read(OnOffStatus);
+        DEBUG(
+            "EL2: wake state (%s): PMIC irq top 0x%x mask 0x%x, on/off irq mask 0x%x, on/off status 0x%x, nverc 0x%x (-1: unread)\n",
+            when, irqTop, irqTopMask, onOffIrqMask, onOffStatus, nvErc
+        );
         SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, true);
         reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5, sourceI2c5);
         SetCarBit(CLK_RST_CONTROLLER_CLK_ENB_H_SET, CLK_RST_CONTROLLER_CLK_ENB_H_CLR, CarI2c5Bit, (enbH & CarI2c5Bit) != 0);
@@ -1760,6 +1852,218 @@ namespace ams::hvisor::platform {
 
     namespace {
 
+        /*
+            LZ4 block format compressor (https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md), the fast
+            greedy one: a 4096-entry hash of 4-byte sequences, positions within the block (at most 64KB, so offsets
+            always fit), skipping ahead faster the longer nothing matches. Returns the compressed size, 0 if it
+            wouldn't fit in dstCapacity. table: 4096 entries, any content.
+        */
+        constexpr size_t Lz4HashLog = 12;
+        constexpr size_t Lz4MaxBlock = 64 * 1024;
+
+        inline u32 Lz4Read32(const u8 *p)
+        {
+            u32 v;
+            std::memcpy(&v, p, sizeof(v));
+            return v;
+        }
+
+        inline u32 Lz4Hash(u32 sequence)
+        {
+            return (sequence * 2654435761u) >> (32 - Lz4HashLog);
+        }
+
+        u8 *Lz4WriteLength(u8 *op, size_t length)
+        {
+            for (; length >= 255; length -= 255) {
+                *op++ = 255;
+            }
+            *op++ = static_cast<u8>(length);
+            return op;
+        }
+
+        size_t Lz4Compress(const u8 *src, size_t srcSize, u8 *dst, size_t dstCapacity, u16 *table)
+        {
+            const u8 *ip = src, *anchor = src;
+            const u8 *const end = src + srcSize;
+            const u8 *const matchLimit = end - 5;   // the last 5 bytes are always literals
+            const u8 *const scanLimit = end - 12;   // no match starts in the last 12
+            u8 *op = dst;
+            u8 *const opEnd = dst + dstCapacity;
+
+            std::memset(table, 0, sizeof(u16) << Lz4HashLog);
+            if (srcSize >= 13) {
+                ip++;
+                u32 misses = 0;
+                while (ip < scanLimit) {
+                    const u32 sequence = Lz4Read32(ip);
+                    const u32 h = Lz4Hash(sequence);
+                    const u8 *ref = src + table[h];
+                    table[h] = static_cast<u16>(ip - src);
+                    if (ref >= ip || Lz4Read32(ref) != sequence) {
+                        ip += 1 + (misses++ >> 6);
+                        continue;
+                    }
+                    misses = 0;
+                    while (ip > anchor && ref > src && ip[-1] == ref[-1]) {
+                        ip--;
+                        ref--;
+                    }
+                    // Eight bytes at a time: the first that differs is the lowest set byte of the XOR (little endian)
+                    const u8 *mp = ip + 4, *rp = ref + 4;
+                    bool differs = false;
+                    while (mp + sizeof(u64) <= matchLimit) {
+                        u64 a, b;
+                        std::memcpy(&a, mp, sizeof(a));
+                        std::memcpy(&b, rp, sizeof(b));
+                        if (a != b) {
+                            mp += __builtin_ctzll(a ^ b) / 8;
+                            differs = true;
+                            break;
+                        }
+                        mp += sizeof(u64);
+                        rp += sizeof(u64);
+                    }
+                    while (!differs && mp < matchLimit && *mp == *rp) {
+                        mp++;
+                        rp++;
+                    }
+                    const size_t literals = ip - anchor, matchLength = mp - ip - 4;
+                    if (op + 1 + literals / 255 + 1 + literals + 2 + matchLength / 255 + 1 > opEnd) {
+                        return 0;
+                    }
+                    u8 *token = op++;
+                    *token = static_cast<u8>(std::min<size_t>(literals, 15) << 4);
+                    if (literals >= 15) {
+                        op = Lz4WriteLength(op, literals - 15);
+                    }
+                    std::memcpy(op, anchor, literals);
+                    op += literals;
+                    const u16 offset = static_cast<u16>(ip - ref);
+                    *op++ = static_cast<u8>(offset);
+                    *op++ = static_cast<u8>(offset >> 8);
+                    *token |= static_cast<u8>(std::min<size_t>(matchLength, 15));
+                    if (matchLength >= 15) {
+                        op = Lz4WriteLength(op, matchLength - 15);
+                    }
+                    ip = anchor = mp;
+                }
+            }
+            const size_t literals = end - anchor;
+            if (op + 1 + literals / 255 + 1 + literals > opEnd) {
+                return 0;
+            }
+            u8 *token = op++;
+            *token = static_cast<u8>(std::min<size_t>(literals, 15) << 4);
+            if (literals >= 15) {
+                op = Lz4WriteLength(op, literals - 15);
+            }
+            std::memcpy(op, anchor, literals);
+            op += literals;
+            return op - dst;
+        }
+
+        // Its working memory (cacheable)
+        u16 g_lz4Table[1 << Lz4HashLog];
+
+        // Every u64 of the page the same (zero, or a fill pattern)
+        bool IsUniformPage(const u64 *page)
+        {
+            const u64 first = page[0];
+            for (size_t i = 1; i < 0x1000 / sizeof(u64); i++) {
+                if (page[i] != first) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+    }
+
+    u64 SdCard::RunRamContentProbe()
+    {
+        constexpr uintptr_t RamStart = 0x80060000;
+        constexpr size_t Lz4SampleBytes = 1ul << 30;
+        ENSURE(!g_session.active);
+        const uintptr_t dmaWindow = GetDmaWindow();
+        if (dmaWindow == 0) {
+            return LiveTestResult_NoDmaWindow;
+        }
+        const uintptr_t ramEnd = bootInfo.reservedMemoryAddress;
+        if (!GuestPause::StopPrimaryForHypervisor(0)) {
+            return LiveTestResult_CouldNotStop;
+        }
+        MapIdentity(DramStart, ramEnd - DramStart, true);
+        MapIdentity(dmaWindow, bootInfo.dmaWindowSize, true);
+        u8 *const out = reinterpret_cast<u8 *>(GetDmaBufferAddress());
+        u16 *const table = g_lz4Table;
+
+        // Pages: zero, uniform (one u64 repeated, zero included); 64KB blocks and 4MB chunks all zero
+        u64 t = GetMicroSeconds();
+        u64 pages = 0, zeroPages = 0, uniformPages = 0, zeroBlocks = 0, blocks = 0, zeroChunks = 0, chunks = 0;
+        u64 firstPattern = 0, patternPages = 0;
+        bool chunkZero = true, blockZero = true;
+        for (uintptr_t pa = RamStart; pa + 0x1000 <= ramEnd; pa += 0x1000) {
+            const u64 *page = reinterpret_cast<const u64 *>(pa);
+            const bool uniform = IsUniformPage(page);
+            const bool zero = uniform && page[0] == 0;
+            pages++;
+            zeroPages += zero;
+            uniformPages += uniform;
+            if (uniform && !zero) {
+                if (patternPages == 0) {
+                    firstPattern = page[0];
+                }
+                patternPages += page[0] == firstPattern;
+            }
+            blockZero &= zero;
+            chunkZero &= zero;
+            if (((pa + 0x1000) & 0xFFFF) == 0) {
+                blocks++;
+                zeroBlocks += blockZero;
+                blockZero = true;
+            }
+            if (((pa + 0x1000) & 0x3FFFFF) == 0) {
+                chunks++;
+                zeroChunks += chunkZero;
+                chunkZero = true;
+            }
+        }
+        const u64 scanUs = GetMicroSeconds() - t;
+
+        // LZ4 over the first Lz4SampleBytes of what isn't zero, 64KB at a time (the zero pages in a block go with it)
+        t = GetMicroSeconds();
+        u64 lz4In = 0, lz4Out = 0, lz4Incompressible = 0;
+        for (uintptr_t pa = util::AlignUp(RamStart, Lz4MaxBlock); pa + Lz4MaxBlock <= ramEnd && lz4In < Lz4SampleBytes; pa += Lz4MaxBlock) {
+            const u8 *block = reinterpret_cast<const u8 *>(pa);
+            bool zero = true;
+            for (size_t i = 0; i < Lz4MaxBlock && zero; i += 0x1000) {
+                zero = IsUniformPage(reinterpret_cast<const u64 *>(block + i)) && *reinterpret_cast<const u64 *>(block + i) == 0;
+            }
+            if (zero) {
+                continue;
+            }
+            const size_t size = Lz4Compress(block, Lz4MaxBlock, out, Lz4MaxBlock, table);
+            lz4In += Lz4MaxBlock;
+            lz4Out += size != 0 ? size : Lz4MaxBlock;
+            lz4Incompressible += size == 0;
+        }
+        const u64 lz4Us = GetMicroSeconds() - t;
+
+        UnmapIdentity();
+        GuestPause::ReleasePrimaryFromHypervisor();
+
+        DEBUG("EL2: RAM probe: %lu MB, scanned in %lu ms: zero pages %lu of %lu (%lu MB), uniform %lu, pattern 0x%lx x%lu\n",
+              (ramEnd - RamStart) >> 20, scanUs / 1000, zeroPages, pages, (zeroPages * 0x1000) >> 20, uniformPages, firstPattern, patternPages);
+        DEBUG("EL2: RAM probe: zero 64KB blocks %lu of %lu, zero 4MB chunks %lu of %lu\n", zeroBlocks, blocks, zeroChunks, chunks);
+        DEBUG("EL2: RAM probe: LZ4 on %lu MB of nonzero 64KB blocks: %lu MB out (%lu%%), %lu incompressible, %lu ms (%lu MB/s)\n",
+              lz4In >> 20, lz4Out >> 20, lz4In != 0 ? lz4Out * 100 / lz4In : 0, lz4Incompressible, lz4Us / 1000,
+              lz4Us != 0 ? (lz4In >> 20) * 1'000'000 / lz4Us : 0);
+        return LiveTestResult_Success;
+    }
+
+    namespace {
+
         // How far the sleep entry test goes (SleepEntryTestStage; kept across deep sleep): off until asked for
         u32 g_sleepEntryTestStage;
 
@@ -1905,6 +2209,954 @@ namespace ams::hvisor::platform {
             return mismatches == 0;
         }
 
+        /*
+            Hot swap (see SdCard::SwapRam): an instance's RAM image, in 64KB blocks from GuestRamStart, each
+            LZ4-compressed (raw when that isn't smaller, nothing when it's all zeroes), kept in the stash (see
+            BootInfo::stashSize):
+                - the two instances' indexes (SwapIndexBytes each: each block's size, 0 for zeroes, SwapBlockSize for raw);
+                - a scratch block;
+                - the ring (StashRingOffset on): the images' blocks, in order, none wrapping around its end (one that
+                  wouldn't fit before it starts at its start instead, see RingPlace).
+            The conveyor (see RunConveyor) swaps two instances in place, block by block: the one going to sleep's block
+            compressed into the ring, then the other's decompressed from it over the same RAM, its room in the ring free
+            for the next ones. What no longer fits in the ring goes to the instance's swap file on the card instead, as
+            one stream from the start of its RAM area, staged in the DMA window (the only memory of ours the card
+            controller reaches):
+                - DmaWriteStagingOffset: StagingSize of stream on its way to the card, and room for one more block;
+                - DmaReadStagingOffset: as much on its way from it.
+        */
+        constexpr size_t SwapBlockSize = Lz4MaxBlock;
+        constexpr size_t SwapMaxBlocks = 65536;                    // 4GB
+        constexpr size_t SwapIndexBytes = SwapMaxBlocks * sizeof(u32);
+        constexpr size_t StashScratchOffset = 2 * SwapIndexBytes;
+        constexpr size_t StashRingOffset = StashScratchOffset + SwapBlockSize;
+        constexpr size_t StagingSize = 2 << 20;
+        constexpr size_t StagingRoom = StagingSize + SwapBlockSize + 2 * SdCard::SectorSize;
+        constexpr size_t DmaWriteStagingOffset = 512 * 1024;
+        constexpr size_t DmaReadStagingOffset = DmaWriteStagingOffset + (StagingRoom + 0xFFFF) / 0x10000 * 0x10000;
+
+        /*
+            The 1GB the DMA window is in (with the top of the guest's RAM) is identity-mapped uncacheable for the card
+            driver; the CPU's compression and decompression go through a cacheable view of it instead (SwapRam maps
+            it), the stream's staging cleaned to memory before the card reads it and invalidated after it writes it.
+        */
+        constexpr uintptr_t CachedViewVa = 0x4000000000ul;
+        uintptr_t g_cachedViewPa;  // the 1GB block mapped there, 0 if none
+
+        template<typename T = u8>
+        T *CpuView(uintptr_t pa)
+        {
+            if (g_cachedViewPa != 0 && (pa >> 30) == (g_cachedViewPa >> 30)) {
+                return reinterpret_cast<T *>(CachedViewVa + (pa & 0x3FFFFFFFul));
+            }
+            return reinterpret_cast<T *>(pa);
+        }
+
+        bool IsZero(uintptr_t pa, size_t size)
+        {
+            const u64 *words = CpuView<const u64>(pa);
+            for (size_t i = 0; i < size / sizeof(u64); i += 8) {
+                if ((words[i] | words[i + 1] | words[i + 2] | words[i + 3] | words[i + 4] | words[i + 5] | words[i + 6] | words[i + 7]) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // LZ4 block format decompressor; false unless it makes exactly dstSize bytes from exactly srcSize
+        bool Lz4Decompress(const u8 *src, size_t srcSize, u8 *dst, size_t dstSize)
+        {
+            const u8 *ip = src;
+            const u8 *const ipEnd = src + srcSize;
+            u8 *op = dst;
+            u8 *const opEnd = dst + dstSize;
+            const auto readLength = [&](size_t &length) {
+                u8 b;
+                do {
+                    if (ip >= ipEnd) {
+                        return false;
+                    }
+                    b = *ip++;
+                    length += b;
+                } while (b == 255);
+                return true;
+            };
+
+            while (ip < ipEnd) {
+                const u8 token = *ip++;
+                size_t literals = token >> 4;
+                if (literals == 15 && !readLength(literals)) {
+                    return false;
+                }
+                if (literals > static_cast<size_t>(ipEnd - ip) || literals > static_cast<size_t>(opEnd - op)) {
+                    return false;
+                }
+                std::memcpy(op, ip, literals);
+                op += literals;
+                ip += literals;
+                if (ip == ipEnd) {
+                    break;
+                }
+                if (ipEnd - ip < 2) {
+                    return false;
+                }
+                const size_t offset = ip[0] | (ip[1] << 8);
+                ip += 2;
+                size_t matchLength = token & 15;
+                if (matchLength == 15 && !readLength(matchLength)) {
+                    return false;
+                }
+                matchLength += 4;
+                if (offset == 0 || offset > static_cast<size_t>(op - dst) || matchLength > static_cast<size_t>(opEnd - op)) {
+                    return false;
+                }
+                const u8 *match = op - offset;
+                size_t i = 0;
+                if (offset >= sizeof(u64)) {
+                    for (; i + sizeof(u64) <= matchLength; i += sizeof(u64)) {
+                        std::memcpy(op + i, match + i, sizeof(u64));
+                    }
+                }
+                for (; i < matchLength; i++) {
+                    op[i] = match[i];
+                }
+                op += matchLength;
+            }
+            return op == opEnd;
+        }
+
+        // Defined with the status screen below: the transfer's progress, on it (at most a few times a second)
+        void ShowTransferProgress(bool save, u32 role, size_t megabytesDone, size_t megabytesTotal, u64 startUs);
+
+        // An instance's image in the stash (see above): its blocks' room in the ring (logical offsets, which only ever
+        // grow; padding included), and from which block on its blocks are in its swap file instead, how many bytes
+        struct StashImage {
+            bool valid;
+            u64 ringStart, ringEnd;
+            size_t firstCardBlock;
+            u64 cardBytes;
+        };
+        StashImage g_stashImages[2];
+        // The ring's room in use, [g_ringHead, g_ringTail) (logical offsets: modulo its size)
+        u64 g_ringHead, g_ringTail;
+
+        uintptr_t StashAddress()
+        {
+            return bootInfo.reservedMemoryAddress + bootInfo.requiredMemorySize +
+                   (bootInfo.numGuests - 1) * bootInfo.secondaryGuestMemorySize + bootInfo.alternateAreaSize;
+        }
+
+        size_t RingSize()
+        {
+            return bootInfo.stashSize > StashRingOffset ? util::AlignDown(bootInfo.stashSize - StashRingOffset, SwapBlockSize) : 0;
+        }
+
+        // Where a block of that size goes at that position: there, or at the ring's start if it would wrap
+        u64 RingPlace(u64 position, size_t size, size_t ringSize)
+        {
+            const size_t offset = position % ringSize;
+            return offset + size > ringSize ? position + (ringSize - offset) : position;
+        }
+
+        // An image no longer needed: its room back, if at either end of what's in use (it's only ever the oldest or
+        // the newest one)
+        void DropStashImage(StashImage &image)
+        {
+            if (image.valid) {
+                if (image.ringStart == g_ringHead) {
+                    g_ringHead = image.ringEnd;
+                } else if (image.ringEnd == g_ringTail) {
+                    g_ringTail = image.ringStart;
+                }
+                image.valid = false;
+            }
+            if (!g_stashImages[0].valid && !g_stashImages[1].valid) {
+                g_ringHead = g_ringTail = 0;
+            }
+        }
+
+        struct ConveyorStats {
+            u64 savedRing, savedCard, restoredRing, restoredCard;
+        };
+
+        /*
+            In a session from scratch, RAM mapped cacheable (see CpuView): saveRole's image from RAM into the stash and
+            restoreRole's (in it) back into RAM, block by block (see above); either may be absent, they can't be the
+            same. A failure with restoreRole leaves RAM part one, part the other.
+        */
+        Result RunConveyor(std::optional<u32> saveRole, std::optional<u32> restoreRole, uintptr_t ramEnd, ConveyorStats &stats)
+        {
+            ENSURE(!saveRole.has_value() || !restoreRole.has_value() || *saveRole != *restoreRole);
+            const HotSwapImageHeader &header = HotSwap::GetAlternateImageHeader();
+            constexpr u32 headerAreaSectors = SwapFileHeader::SwapHeaderAreaSize / SdCard::SectorSize;
+            const uintptr_t stash = StashAddress();
+            const size_t ringSize = RingSize();
+            u8 *const ring = CpuView(stash + StashRingOffset);
+            u8 *const scratch = CpuView(stash + StashScratchOffset);
+            const uintptr_t writeStagingPa = SdCard::GetDmaBufferAddress() + DmaWriteStagingOffset;
+            const uintptr_t readStagingPa = SdCard::GetDmaBufferAddress() + DmaReadStagingOffset;
+            u8 *const writeStaging = CpuView(writeStagingPa);
+            u8 *const readStaging = CpuView(readStagingPa);
+            const size_t blocks = (ramEnd - GuestRamStart) / SwapBlockSize;
+            const size_t megabytesTotal = (ramEnd - GuestRamStart) >> 20;
+            const u64 startUs = GetMicroSeconds();
+            stats = {};
+
+            // The one going to sleep: into the ring after what's there (anything of its own there is stale), then
+            // into its swap file once the ring is full
+            StashImage *out = nullptr;
+            u32 *outIndex = nullptr;
+            u32 outSector = 0;
+            size_t fill = 0;
+            if (saveRole.has_value()) {
+                out = &g_stashImages[*saveRole];
+                DropStashImage(*out);
+                *out = { .valid = false, .ringStart = g_ringTail, .ringEnd = g_ringTail, .firstCardBlock = blocks, .cardBytes = 0 };
+                outIndex = CpuView<u32>(stash + *saveRole * SwapIndexBytes);
+                outSector = header.swapFiles[*saveRole].sector + headerAreaSectors;
+            }
+            const auto flush = [&](size_t bytes) -> Result {
+                cpu::CleanInvalidateDataCacheRange(writeStaging, bytes);
+                Result result = SdCard::Write(outSector, static_cast<u32>(bytes / SdCard::SectorSize), writeStagingPa);
+                if (R_FAILED(result)) {
+                    result = SdCard::Write(outSector, static_cast<u32>(bytes / SdCard::SectorSize), writeStagingPa);
+                }
+                R_TRY(result);
+                outSector += bytes / SdCard::SectorSize;
+                std::memmove(writeStaging, writeStaging + bytes, fill - bytes);
+                fill -= bytes;
+                R_SUCCEED();
+            };
+
+            // The one coming back: its room in the ring free as it goes if it's the oldest image there; what's in its
+            // swap file read StagingSize at a time behind what's left of it, which is moved down first so that the
+            // read lands sector-aligned
+            StashImage *in = nullptr;
+            const u32 *inIndex = nullptr;
+            u64 inPosition = 0;
+            bool inAtHead = false;
+            u32 inSector = 0, inFileEnd = 0;
+            size_t start = 0, end = 0;
+            if (restoreRole.has_value()) {
+                in = &g_stashImages[*restoreRole];
+                inIndex = CpuView<const u32>(stash + *restoreRole * SwapIndexBytes);
+                inPosition = in->ringStart;
+                inAtHead = in->ringStart == g_ringHead;
+                inSector = header.swapFiles[*restoreRole].sector + headerAreaSectors;
+                inFileEnd = header.swapFiles[*restoreRole].sector + header.swapFiles[*restoreRole].sectorCount;
+            }
+            // What the card writes, read through the cacheable view: no line of it in the caches before (none evicted
+            // over it meanwhile) nor after (none stale)
+            const auto read = [&](u32 count, uintptr_t pa) -> Result {
+                cpu::CleanInvalidateDataCacheRange(CpuView(pa), count * SdCard::SectorSize);
+                Result result = SdCard::Read(inSector, count, pa);
+                if (R_FAILED(result)) {
+                    result = SdCard::Read(inSector, count, pa);
+                }
+                cpu::CleanInvalidateDataCacheRange(CpuView(pa), count * SdCard::SectorSize);
+                R_TRY(result);
+                inSector += count;
+                R_SUCCEED();
+            };
+            DEBUG(
+                "EL2: RAM swap: conveyor: RAM 0x%lx-0x%lx, stash 0x%lx, ring 0x%lx bytes (0x%lx-0x%lx in use)\n",
+                GuestRamStart, ramEnd, stash, ringSize, g_ringHead, g_ringTail
+            );
+
+            for (size_t b = 0; b < blocks; b++) {
+                SetWatchdog(10);
+                // Development aid: how far it got, on the card, should it never finish
+                if (b % 4096 == 0) {
+                    DEBUG("EL2: RAM swap: conveyor at block %lu of %lu, ring tail 0x%lx, in at 0x%lx\n", b, blocks, g_ringTail, inPosition);
+                    static_cast<void>(SaveLogToSwapFile(header.swapFiles[0].sector, SdCard::GetDmaBufferAddress()));
+                }
+                const uintptr_t pa = GuestRamStart + b * SwapBlockSize;
+                u8 *const ram = CpuView(pa);
+
+                // Out, compressed first: where it goes in the ring if a block of any size fits there (the ring's free
+                // room, past what's left of the other's), else into the scratch block
+                size_t outSize = 0;
+                u8 *outData = nullptr;
+                if (out != nullptr) {
+                    if (!IsZero(pa, SwapBlockSize)) {
+                        const u64 head = inAtHead ? inPosition : g_ringHead;
+                        const u64 place = RingPlace(g_ringTail, SwapBlockSize, ringSize);
+                        const bool inRing = out->firstCardBlock == blocks && place + SwapBlockSize - head <= ringSize;
+                        outData = inRing ? ring + place % ringSize : scratch;
+                        outSize = Lz4Compress(ram, SwapBlockSize, outData, SwapBlockSize - 1, g_lz4Table);
+                        if (outSize == 0) {
+                            std::memcpy(outData, ram, SwapBlockSize);
+                            outSize = SwapBlockSize;
+                        }
+                    }
+                    outIndex[b] = static_cast<u32>(outSize);
+                }
+
+                // In, over it
+                if (in != nullptr) {
+                    const size_t size = inIndex[b];
+                    if (size == 0) {
+                        std::memset(ram, 0, SwapBlockSize);
+                    } else {
+                        if (size > SwapBlockSize) {
+                            return sdmmc::ResultNotImplemented();
+                        }
+                        const u8 *src;
+                        if (b < in->firstCardBlock) {
+                            inPosition = RingPlace(inPosition, size, ringSize);
+                            src = ring + inPosition % ringSize;
+                            inPosition += size;
+                            stats.restoredRing += size;
+                        } else {
+                            if (end - start < size) {
+                                const size_t left = end - start;
+                                const size_t base = util::AlignUp(left, SdCard::SectorSize) - left;
+                                std::memmove(readStaging + base, readStaging + start, left);
+                                start = base;
+                                end = base + left;
+                                const u32 count = static_cast<u32>(std::min<size_t>(StagingSize / SdCard::SectorSize, inFileEnd - inSector));
+                                R_TRY(read(count, readStagingPa + end));
+                                end += count * SdCard::SectorSize;
+                                if (end - start < size) {
+                                    return sdmmc::ResultNotImplemented();
+                                }
+                            }
+                            src = readStaging + start;
+                            start += size;
+                            stats.restoredCard += size;
+                        }
+                        if (size == SwapBlockSize) {
+                            std::memcpy(ram, src, SwapBlockSize);
+                        } else if (!Lz4Decompress(src, size, ram, SwapBlockSize)) {
+                            DEBUG("EL2: RAM swap: block %lu (0x%lx) doesn't decompress\n", b, pa);
+                            return sdmmc::ResultNotImplemented();
+                        }
+                    }
+                }
+
+                // Out, into the ring (with the room the other's block just left) or, once it doesn't fit, to the card
+                if (outSize != 0) {
+                    if (out->firstCardBlock == blocks) {
+                        const u64 head = inAtHead ? inPosition : g_ringHead;
+                        const u64 place = RingPlace(g_ringTail, outSize, ringSize);
+                        if (place + outSize - head <= ringSize) {
+                            if (outData != ring + place % ringSize) {
+                                std::memmove(ring + place % ringSize, outData, outSize);
+                            }
+                            g_ringTail = place + outSize;
+                            stats.savedRing += outSize;
+                        } else {
+                            out->firstCardBlock = b;
+                        }
+                    }
+                    if (b >= out->firstCardBlock) {
+                        std::memcpy(writeStaging + fill, outData, outSize);
+                        fill += outSize;
+                        stats.savedCard += outSize;
+                        if (fill >= StagingSize) {
+                            R_TRY(flush(util::AlignDown(fill, SdCard::SectorSize)));
+                        }
+                    }
+                }
+
+                if (b % 256 == 0) {
+                    ShowTransferProgress(out != nullptr, saveRole.value_or(restoreRole.value_or(0)), (b * SwapBlockSize) >> 20, megabytesTotal, startUs);
+                }
+            }
+
+            if (out != nullptr) {
+                if (fill != 0) {
+                    std::memset(writeStaging + fill, 0, util::AlignUp(fill, SdCard::SectorSize) - fill);
+                    fill = util::AlignUp(fill, SdCard::SectorSize);
+                    R_TRY(flush(fill));
+                }
+                out->ringEnd = g_ringTail;
+                out->cardBytes = stats.savedCard;
+                out->valid = true;
+            }
+            if (in != nullptr) {
+                DropStashImage(*in);
+            }
+            R_SUCCEED();
+        }
+
+    }
+
+    /*
+        Hot swap's status screen, while the RAM swap keeps the console black for a minute or more: the display brought
+        up the way fusee does it on coldboot (fusee_display.cpp: panel power, PLLD, DSI, the panel's own commands, the
+        display controller showing a framebuffer of ours, the backlight), text drawn into it with fusee's font, then
+        everything put back the way Horizon's sleep left it (off: its wake brings the display up itself). The
+        framebuffer is at the top of the other instance's area (past its image), which only we use; the display
+        controller reaches it bypassing the SMMU. Erista, non-Aula only (this console). In a SwapRam session, I2C5 up.
+    */
+    namespace status_screen {
+
+        constexpr bool Enabled = false;
+
+        namespace {
+
+            #include "../../../../fusee/program/source/fusee_display_config.inc"
+            #include "../../../../fusee/program/source/fusee_font.inc"
+
+            constexpr uintptr_t Disp1PhysicalAddress    = 0x54200000;
+            constexpr uintptr_t DsiPhysicalAddress      = 0x54300000;
+            constexpr uintptr_t MipiCalPhysicalAddress  = 0x700E3000;
+            constexpr uintptr_t PwmPhysicalAddress      = 0x7000A000;
+            constexpr size_t GpioPort3Cnf0 = 0x200, GpioPort3Oe0 = 0x210, GpioPort3Out0 = 0x220;
+            constexpr size_t GpioPort6Cnf1 = 0x504, GpioPort6Oe1 = 0x514, GpioPort6Out1 = 0x524;
+            constexpr u32 PmicLdo0Cfg = 0x23;
+            constexpr u32 HotResetDc = BIT(2) | BIT(3);
+            constexpr uintptr_t DcAsidRegisters[] = {
+                McPhysicalAddress + MC_SMMU_DC_ASID, McPhysicalAddress + MC_SMMU_DCB_ASID, McPhysicalAddress + MC_SMMU_DC1_ASID,
+            };
+            constexpr uintptr_t PinmuxPads[] = {
+                PINMUX_AUX_NFC_EN, PINMUX_AUX_NFC_INT, PINMUX_AUX_LCD_BL_PWM, PINMUX_AUX_LCD_BL_EN, PINMUX_AUX_LCD_RST,
+            };
+            constexpr size_t GpioRegisters[] = {GpioPort3Cnf0, GpioPort3Oe0, GpioPort3Out0, GpioPort6Cnf1, GpioPort6Oe1, GpioPort6Out1};
+            constexpr uintptr_t CarRegisters[] = {
+                CLK_RST_CONTROLLER_CLK_SOURCE_DISP1, CLK_RST_CONTROLLER_PLLD_BASE, CLK_RST_CONTROLLER_PLLD_MISC1,
+                CLK_RST_CONTROLLER_PLLD_MISC, CLK_RST_CONTROLLER_CLK_SOURCE_UART_FST_MIPI_CAL,
+                CLK_RST_CONTROLLER_CLK_SOURCE_DSIA_LP, CLK_RST_CONTROLLER_CLK_SOURCE_PWM,
+            };
+
+            // The panel is mounted sideways: a framebuffer line per screen column (as the screen log draws)
+            constexpr size_t FrameBufferWidth = 1280, FrameBufferStride = 768, ScreenHeight = 720;
+            constexpr size_t FrameBufferBytes = FrameBufferWidth * FrameBufferStride * sizeof(u32);
+            constexpr size_t Scale = 3, CharWidth = FontWidth * Scale, CharHeight = FontHeight * Scale;
+            constexpr size_t Columns = FrameBufferWidth / CharWidth, Rows = ScreenHeight / CharHeight;
+
+            struct Saved {
+                u32 pinmux[std::size(PinmuxPads)];
+                u32 gpio[std::size(GpioRegisters)];
+                u32 car[std::size(CarRegisters)];
+                u32 carEnb[std::size(CarBanks)], carRst[std::size(CarBanks)];
+                u32 asid[std::size(DcAsidRegisters)];
+                u32 hotReset, dpdStatus, dpd2Status, pwmCsr, ptb;
+                u8 ldo0;
+            };
+            Saved g_saved;
+            bool g_shown;
+            uintptr_t g_frameBuffer;
+            u32 g_lcdVendor;
+
+            /*
+                The display controller only reaches the low 4GB, the framebuffer's above (ours, not Horizon's): it
+                reads it through the SMMU, at FrameBufferIova, an address space of its own (SmmuAsid: its page
+                directory pointer saved and put back) mapping it with a page table, both of them right below it.
+            */
+            constexpr u32 SmmuAsid = 127;
+            constexpr u32 FrameBufferIova = 0x40000000;
+            constexpr size_t SmmuTablesBytes = 0x2000;
+            constexpr u32 SmmuAttributes = BIT(31) | BIT(30) | BIT(29); // readable, writable, nonsecure
+            constexpr u32 SmmuPdeNext = BIT(28);
+            static_assert(FrameBufferBytes <= 1024 * 0x1000, "one page table");
+
+            void SmmuFlush()
+            {
+                sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_SMMU_PTC_FLUSH_0, 0xFFFFFFFFu, 0);
+                sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_SMMU_TLB_FLUSH, 0xFFFFFFFFu, 0);
+                static_cast<void>(sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_SMMU_CONFIG));
+            }
+
+            u32 SmmuSetDirectory(u32 data)
+            {
+                sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_SMMU_PTB_ASID, 0xFFFFFFFFu, SmmuAsid);
+                const u32 old = sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_SMMU_PTB_DATA).value_or(0);
+                sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_SMMU_PTB_DATA, 0xFFFFFFFFu, data);
+                SmmuFlush();
+                return old;
+            }
+
+            void SmmuMapFrameBuffer()
+            {
+                u32 *directory = reinterpret_cast<u32 *>(g_frameBuffer - SmmuTablesBytes);
+                u32 *table = directory + 0x1000 / sizeof(u32);
+                std::memset(directory, 0, SmmuTablesBytes);
+                for (size_t i = 0; i < FrameBufferBytes / 0x1000; i++) {
+                    table[i] = static_cast<u32>((g_frameBuffer + i * 0x1000) >> 12) | SmmuAttributes;
+                }
+                directory[FrameBufferIova >> 22] = static_cast<u32>(reinterpret_cast<uintptr_t>(table) >> 12) | SmmuAttributes | SmmuPdeNext;
+                __asm__ __volatile__("dsb sy" ::: "memory");
+                g_saved.ptb = SmmuSetDirectory(static_cast<u32>(reinterpret_cast<uintptr_t>(directory) >> 12) | SmmuAttributes);
+            }
+
+            uintptr_t Disp1()   { return dd::QueryIoMapping(Disp1PhysicalAddress, 0x10000); }
+            uintptr_t Dsi()     { return dd::QueryIoMapping(DsiPhysicalAddress, 0x1000); }
+            uintptr_t MipiCal() { return dd::QueryIoMapping(MipiCalPhysicalAddress, 0x1000); }
+            uintptr_t Pwm()     { return dd::QueryIoMapping(PwmPhysicalAddress, 0x1000); }
+
+            void Writes(uintptr_t base, const RegisterWrite *writes, size_t count)
+            {
+                for (size_t i = 0; i < count; i++) {
+                    reg::Write(base + writes[i].offset, writes[i].value);
+                }
+            }
+
+            void SleepOrWrites(uintptr_t base, const SleepOrRegisterWrite *writes, size_t count)
+            {
+                for (size_t i = 0; i < count; i++) {
+                    if (writes[i].kind == SleepOrRegisterWriteKind_Sleep) {
+                        util::WaitMicroSeconds(writes[i].offset * 1000ul);
+                    } else {
+                        reg::Write(base + sizeof(u32) * writes[i].offset, writes[i].value);
+                    }
+                }
+            }
+
+            #define STATUS_WRITES(base, writes)          Writes(base, writes, std::size(writes))
+            #define STATUS_SLEEP_OR_WRITES(base, writes) SleepOrWrites(base, writes, std::size(writes))
+
+            void DsiCommand(u32 value)
+            {
+                reg::Write(Dsi() + sizeof(u32) * DSI_WR_DATA, value);
+                reg::Write(Dsi() + sizeof(u32) * DSI_TRIGGER, DSI_TRIGGER_HOST);
+            }
+
+            void WaitDsiTrigger()
+            {
+                for (const u64 start = GetMicroSeconds(); GetMicroSeconds() - start < 250'000 && reg::Read(Dsi() + sizeof(u32) * DSI_TRIGGER) != 0;) {
+                }
+                util::WaitMicroSeconds(5'000);
+            }
+
+            bool SetLdo0(u8 value)
+            {
+                return sdmmc::impl::i2c_impl::Send(sdmmc::impl::i2c_impl::Port_5, Max77620Address, PmicLdo0Cfg, &value, 1);
+            }
+
+            void DrawText(size_t column, size_t row, const char *text, u32 color)
+            {
+                volatile u32 *fb = reinterpret_cast<volatile u32 *>(g_frameBuffer);
+                for (; *text != '\0' && column < Columns; text++, column++) {
+                    const u8 *glyph = FontData + static_cast<u8>(*text) * FontHeight;
+                    for (size_t dy = 0; dy < CharHeight; dy++) {
+                        const u8 bits = glyph[dy / Scale];
+                        for (size_t dx = 0; dx < CharWidth; dx++) {
+                            const size_t x = column * CharWidth + dx, y = row * CharHeight + dy;
+                            fb[(FrameBufferWidth - 1 - x) * FrameBufferStride + y] = (bits & (0x80u >> (dx / Scale))) != 0 ? color : 0xFF000000;
+                        }
+                    }
+                }
+            }
+
+        }
+
+        // Where the framebuffer goes, 0 if not there: at the top of the alternate area, clear of the other instance's
+        // image (the stash, past it, is the images')
+        uintptr_t GetFrameBufferAddress()
+        {
+            const uintptr_t area = bootInfo.reservedMemoryAddress + bootInfo.requiredMemorySize +
+                                   (bootInfo.numGuests - 1) * bootInfo.secondaryGuestMemorySize;
+            const uintptr_t fb = util::AlignDown(area + bootInfo.alternateAreaSize - FrameBufferBytes, 0x10000);
+            const uintptr_t imageEnd = area + HotSwapImageHeader::HeaderSize + HotSwap::GetAlternateImageHeader().payloadSize;
+            return bootInfo.alternateAreaSize != 0 && fb - SmmuTablesBytes >= imageEnd && fb >= area ? fb : 0;
+        }
+
+        // The scrolling part, below the swap's own lines
+        constexpr size_t FirstLogRow = 11;
+        size_t g_logRow = FirstLogRow;
+
+        void Line(size_t row, const char *text, u32 color = 0xFFFFFFFF)
+        {
+            if (!g_shown || row >= Rows) {
+                return;
+            }
+            char padded[Columns + 1];
+            size_t n = 0;
+            for (; text[n] != '\0' && n < Columns; n++) {
+                padded[n] = text[n];
+            }
+            for (; n < Columns; n++) {
+                padded[n] = ' ';
+            }
+            padded[Columns] = '\0';
+            DrawText(0, row, padded, color);
+        }
+
+        void Log(const char *text, u32 color = 0xFFC0C0C0)
+        {
+            if (!g_shown) {
+                return;
+            }
+            if (g_logRow >= Rows) {
+                g_logRow = FirstLogRow;
+            }
+            Line(g_logRow++, text, color);
+            Line(g_logRow < Rows ? g_logRow : FirstLogRow, "");
+        }
+
+        // In a SwapRam session (I2C5 set up), or from ShowFromHorizon
+        void Show()
+        {
+            // Off for now: the panel stays white (it gets no video from us yet) and the display left up going into
+            // deep sleep is a suspect for a console that doesn't wake
+            if (g_shown || !Enabled) {
+                return;
+            }
+            g_frameBuffer = GetFrameBufferAddress();
+            if (g_frameBuffer == 0) {
+                DEBUG("EL2: status screen: no framebuffer\n");
+                return;
+            }
+            g_logRow = FirstLogRow;
+            const uintptr_t car = Car(), gpio = Gpio(), apb = ApbMisc();
+            Saved &s = g_saved;
+            for (size_t i = 0; i < std::size(PinmuxPads); i++) { s.pinmux[i] = reg::Read(apb + PinmuxPads[i]); }
+            for (size_t i = 0; i < std::size(GpioRegisters); i++) { s.gpio[i] = reg::Read(gpio + GpioRegisters[i]); }
+            for (size_t i = 0; i < std::size(CarRegisters); i++) { s.car[i] = reg::Read(car + CarRegisters[i]); }
+            for (size_t i = 0; i < std::size(CarBanks); i++) {
+                s.carEnb[i] = reg::Read(car + CarBanks[i].enb);
+                s.carRst[i] = reg::Read(car + CarBanks[i].rst);
+            }
+            SmmuMapFrameBuffer();
+            for (size_t i = 0; i < std::size(DcAsidRegisters); i++) {
+                s.asid[i] = sd_card_glue::AccessSecureRegister(DcAsidRegisters[i]).value_or(0);
+                sd_card_glue::AccessSecureRegister(DcAsidRegisters[i], 0xFFFFFFFFu, BIT(31) | SmmuAsid);
+            }
+            s.hotReset = sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_CLIENT_HOTRESET_CTRL).value_or(0);
+            sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_CLIENT_HOTRESET_CTRL, HotResetDc, 0);
+            s.dpdStatus = sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_IO_DPD_STATUS).value_or(0);
+            s.dpd2Status = sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_IO_DPD2_STATUS).value_or(0);
+            s.ldo0 = 0;
+            static_cast<void>(sdmmc::impl::i2c_impl::Query(&s.ldo0, 1, sdmmc::impl::i2c_impl::Port_5, Max77620Address, PmicLdo0Cfg));
+
+            // Black, then the display up as fusee brings it up, from where a cold boot starts it: the display blocks in
+            // reset (Horizon's settings gone with it), the panel in reset and without its +-5V
+            std::memset(reinterpret_cast<void *>(g_frameBuffer), 0, FrameBufferBytes);
+            reg::ClearBits(gpio + GpioPort6Out1, 0x7);
+            reg::ClearBits(gpio + GpioPort3Out0, 0x3);
+            reg::Write(car + CLK_RST_CONTROLLER_RST_DEV_H_SET, BIT(24) | BIT(16));
+            reg::Write(car + CLK_RST_CONTROLLER_RST_DEV_L_SET, BIT(28) | BIT(27));
+            util::WaitMicroSeconds(50'000);
+            const bool ldo0 = SetLdo0(0xD0);
+            reg::Write(car + CLK_RST_CONTROLLER_RST_DEV_H_CLR, BIT(24) | BIT(16));            // MIPI_CAL, DSI
+            reg::Write(car + CLK_RST_CONTROLLER_CLK_ENB_H_SET, BIT(24) | BIT(16));
+            reg::Write(car + CLK_RST_CONTROLLER_RST_DEV_L_CLR, BIT(28) | BIT(27));            // HOST1X, DISP1
+            reg::Write(car + CLK_RST_CONTROLLER_CLK_ENB_L_SET, BIT(28) | BIT(27));
+            reg::Write(car + CLK_RST_CONTROLLER_CLK_ENB_X_SET, BIT(17));                      // UART_FST_MIPI_CAL
+            reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_UART_FST_MIPI_CAL, (0u << 29) | 10); // PLLP_OUT3, /6
+            reg::Write(car + CLK_RST_CONTROLLER_CLK_ENB_W_SET, BIT(19));                      // DSIA_LP
+            reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_DSIA_LP, (0u << 29) | 10);         // PLLP_OUT0, /6
+            const bool dpd = sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_IO_DPD_REQ, 3u << 30, 1u << 30).has_value() &&
+                             sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_IO_DPD2_REQ, 3u << 30, 1u << 30).has_value();
+            for (const uintptr_t pad : PinmuxPads) {
+                reg::ClearBits(apb + pad, BIT(4));                                             // not tristated
+            }
+            reg::SetBits(gpio + GpioPort3Cnf0, 0x3);
+            reg::SetBits(gpio + GpioPort3Oe0, 0x3);
+            reg::SetBits(gpio + GpioPort3Out0, 0x1);
+            util::WaitMicroSeconds(10'000);
+            reg::SetBits(gpio + GpioPort3Out0, 0x2);
+            util::WaitMicroSeconds(10'000);
+            reg::SetBits(gpio + GpioPort6Cnf1, 0x7);
+            reg::SetBits(gpio + GpioPort6Oe1, 0x7);
+            reg::SetBits(gpio + GpioPort6Out1, 0x2);
+            reg::Write(MipiCal() + MIPI_CAL_MIPI_BIAS_PAD_CFG2, 0);
+
+            STATUS_WRITES(car, DisplayConfigPlld01Erista);
+            STATUS_SLEEP_OR_WRITES(Disp1(), DisplayConfigDc01);
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init01);
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init02Erista);
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init03);
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init05);
+            STATUS_WRITES(Dsi(), DisplayConfigDsiPhyTimingErista);
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init06);
+            STATUS_WRITES(Dsi(), DisplayConfigDsiPhyTimingErista);
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init07);
+            util::WaitMicroSeconds(10'000);
+            reg::SetBits(gpio + GpioPort6Out1, 0x4);                                         // backlight reset
+            util::WaitMicroSeconds(60'000);
+            reg::Write(Dsi() + sizeof(u32) * DSI_BTA_TIMING, 0x50204);
+            DsiCommand(0x337);
+            WaitDsiTrigger();
+            DsiCommand(0x406);
+            WaitDsiTrigger();
+            reg::Write(Dsi() + sizeof(u32) * DSI_HOST_CONTROL, DSI_HOST_CONTROL_TX_TRIG_HOST | DSI_HOST_CONTROL_IMM_BTA | DSI_HOST_CONTROL_CS | DSI_HOST_CONTROL_ECC);
+            for (const u64 start = GetMicroSeconds(); GetMicroSeconds() - start < 150'000 && (reg::Read(Dsi() + sizeof(u32) * DSI_HOST_CONTROL) & DSI_HOST_CONTROL_IMM_BTA) != 0;) {
+            }
+            util::WaitMicroSeconds(5'000);
+            u32 response[3];
+            for (u32 &word : response) {
+                word = reg::Read(Dsi() + sizeof(u32) * DSI_RD_DATA);
+            }
+            g_lcdVendor = ((response[2] & 0xFF) == 0x10 ? 0 : (response[2] >> 8) & 0xFF00) | (response[2] & 0xFF);
+            switch (g_lcdVendor) {
+                case 0x10:
+                    STATUS_SLEEP_OR_WRITES(Dsi(), DisplayConfigJdiSpecificInit01);
+                    break;
+                case 0xF20:
+                case 0xF30:
+                    DsiCommand(0x1105);
+                    util::WaitMicroSeconds(180'000);
+                    reg::Write(Dsi() + sizeof(u32) * DSI_WR_DATA, 0x439);
+                    DsiCommand(0x9483FFB9);
+                    util::WaitMicroSeconds(5'000);
+                    reg::Write(Dsi() + sizeof(u32) * DSI_WR_DATA, 0x739);
+                    reg::Write(Dsi() + sizeof(u32) * DSI_WR_DATA, g_lcdVendor == 0xF20 ? 0x751548B1 : 0x711148B1);
+                    DsiCommand(0x143209);
+                    util::WaitMicroSeconds(5'000);
+                    DsiCommand(0x2905);
+                    break;
+                default:
+                    DsiCommand(0x1105);
+                    util::WaitMicroSeconds(120'000);
+                    DsiCommand(0x2905);
+                    break;
+            }
+            util::WaitMicroSeconds(20'000);
+            STATUS_WRITES(car, DisplayConfigPlld02Erista);
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init08);
+            STATUS_WRITES(Dsi(), DisplayConfigDsiPhyTimingErista);
+            STATUS_SLEEP_OR_WRITES(Dsi(), DisplayConfigDsi01Init09);
+            reg::Write(Disp1() + sizeof(u32) * DC_DISP_DISP_CLOCK_CONTROL, SHIFT_CLK_DIVIDER(4));
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init10);
+            util::WaitMicroSeconds(10'000);
+            STATUS_WRITES(MipiCal(), DisplayConfigMipiCal01);
+            STATUS_WRITES(MipiCal(), DisplayConfigMipiCal02Erista);
+            STATUS_WRITES(Dsi(), DisplayConfigDsi01Init11Erista);
+            STATUS_WRITES(MipiCal(), DisplayConfigMipiCal03Erista);
+            STATUS_WRITES(MipiCal(), DisplayConfigMipiCal04);
+            util::WaitMicroSeconds(10'000);
+            STATUS_SLEEP_OR_WRITES(Disp1(), DisplayConfigDc02);
+
+            // fusee's framebuffer setup, our framebuffer in it (as the SMMU shows it to the display)
+            SleepOrRegisterWrite frameBufferConfig[std::size(DisplayConfigFrameBuffer)];
+            for (size_t i = 0; i < std::size(DisplayConfigFrameBuffer); i++) {
+                frameBufferConfig[i] = DisplayConfigFrameBuffer[i];
+                if (frameBufferConfig[i].kind == SleepOrRegisterWriteKind_Write && frameBufferConfig[i].offset == DC_WINBUF_START_ADDR) {
+                    frameBufferConfig[i].value = FrameBufferIova;
+                }
+            }
+            STATUS_SLEEP_OR_WRITES(Disp1(), frameBufferConfig);
+            util::WaitMicroSeconds(35'000);
+
+            // The backlight: its enable, and its PWM at full duty (Horizon's sleep stopped it)
+            reg::Write(car + CLK_RST_CONTROLLER_CLK_ENB_L_SET, BIT(17));
+            reg::Write(car + CLK_RST_CONTROLLER_RST_DEV_L_CLR, BIT(17));
+            s.pwmCsr = reg::Read(Pwm() + PWM_CONTROLLER_PWM_CSR);
+            reg::Write(Pwm() + PWM_CONTROLLER_PWM_CSR, BIT(31) | (0xFFu << 16));
+            reg::SetBits(gpio + GpioPort6Out1, 0x1);
+
+            g_shown = true;
+            DEBUG(
+                "EL2: status screen: up (panel 0x%x, framebuffer 0x%lx, LDO0 0x%x%s, DPD %s)\n", g_lcdVendor, g_frameBuffer,
+                s.ldo0, ldo0 ? "" : " UNSET", dpd ? "off" : "UNTOUCHED"
+            );
+            DEBUG(
+                "EL2: status screen: panel response %08x %08x %08x, DSI status 0x%x, DC command 0x%x, window A options 0x%x, "
+                "PLLD 0x%x, DISP1 source 0x%x, DPD status 0x%x/0x%x (were 0x%x/0x%x), GPIO I out 0x%x, V out 0x%x\n",
+                response[0], response[1], response[2], reg::Read(Dsi() + sizeof(u32) * DSI_STATUS),
+                reg::Read(Disp1() + sizeof(u32) * DC_CMD_DISPLAY_COMMAND), reg::Read(Disp1() + sizeof(u32) * DC_WIN_WIN_OPTIONS),
+                reg::Read(car + 0xD0), reg::Read(car + 0x138),
+                sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_IO_DPD_STATUS).value_or(~0u),
+                sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_IO_DPD2_STATUS).value_or(~0u), s.dpdStatus, s.dpd2Status,
+                reg::Read(gpio + GpioPort3Out0), reg::Read(gpio + GpioPort6Out1)
+            );
+            DEBUG(
+                "EL2: status screen: DC int 0x%x, window A start 0x%x, SMMU config 0x%x, directory 0x%x (was 0x%x), DC ASID 0x%x\n",
+                reg::Read(Disp1() + sizeof(u32) * DC_CMD_INT_STATUS), reg::Read(Disp1() + sizeof(u32) * DC_WINBUF_START_ADDR),
+                sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_SMMU_CONFIG).value_or(~0u),
+                static_cast<u32>((g_frameBuffer - SmmuTablesBytes) >> 12), s.ptb,
+                sd_card_glue::AccessSecureRegister(DcAsidRegisters[0]).value_or(~0u)
+            );
+            util::WaitMicroSeconds(100'000);
+            DEBUG(
+                "EL2: status screen: 100ms on: DC int 0x%x, state control 0x%x, power 0x%x, disp win options 0x%x\n",
+                reg::Read(Disp1() + sizeof(u32) * DC_CMD_INT_STATUS), reg::Read(Disp1() + sizeof(u32) * DC_CMD_STATE_CONTROL),
+                reg::Read(Disp1() + sizeof(u32) * 0x36), reg::Read(Disp1() + sizeof(u32) * DC_DISP_DISP_WIN_OPTIONS)
+            );
+            DEBUG(
+                "EL2: status screen: DSI control 0x%x power 0x%x host 0x%x status 0x%x, PMC powergate 0x%x\n",
+                reg::Read(Dsi() + sizeof(u32) * DSI_CONTROL), reg::Read(Dsi() + sizeof(u32) * DSI_POWER_CONTROL),
+                reg::Read(Dsi() + sizeof(u32) * DSI_HOST_CONTROL), reg::Read(Dsi() + sizeof(u32) * DSI_STATUS),
+                sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_PWRGATE_STATUS).value_or(~0u)
+            );
+            DEBUG(
+                "EL2: status screen: MC int 0x%x, error 0x%x at 0x%x\n",
+                sd_card_glue::AccessSecureRegister(McPhysicalAddress + 0x0).value_or(~0u),
+                sd_card_glue::AccessSecureRegister(McPhysicalAddress + 0x8).value_or(~0u),
+                sd_card_glue::AccessSecureRegister(McPhysicalAddress + 0xC).value_or(~0u)
+            );
+            // Development aid: the background (where the window isn't, or isn't fetched) red
+            constexpr u32 DcDispBlendBackgroundColor = 0x4E4;
+            reg::Write(Disp1() + sizeof(u32) * DcDispBlendBackgroundColor, 0xFF0000FF);
+            reg::Write(Disp1() + sizeof(u32) * DC_CMD_STATE_CONTROL, GENERAL_UPDATE);
+            reg::Write(Disp1() + sizeof(u32) * DC_CMD_STATE_CONTROL, GENERAL_ACT_REQ);
+        }
+
+        /*
+            From a trap of Horizon's, I2C5 (which Horizon's own driver still owns) borrowed for the panel's supply (LDO0)
+            around fn: its clock, reset and controller registers put back as found afterwards.
+        */
+        template<typename F>
+        void WithBorrowedI2c5(F fn)
+        {
+            constexpr uintptr_t I2c5PhysicalAddress = 0x7000D000;
+            constexpr size_t I2cConfigRegisters[] = {
+                0x00, 0x04, 0x08, 0x0C, 0x10, 0x20, 0x2C, 0x30, 0x34, 0x5C, 0x64, 0x6C, 0x84, 0x94, 0x98, 0x9C, 0xA0,
+            };
+            constexpr size_t I2cConfigLoad = 0x8C;
+            const uintptr_t car = Car(), i2c = dd::QueryIoMapping(I2c5PhysicalAddress, 0x1000);
+            const u32 rstH = reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H), enbH = reg::Read(car + CLK_RST_CONTROLLER_CLK_OUT_ENB_H);
+            const u32 sourceI2c5 = reg::Read(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5);
+            const bool i2cWasUp = (enbH & CarI2c5Bit) != 0 && (rstH & CarI2c5Bit) == 0;
+            u32 i2cRegisters[std::size(I2cConfigRegisters)] = {};
+            if (i2cWasUp) {
+                for (size_t i = 0; i < std::size(I2cConfigRegisters); i++) {
+                    i2cRegisters[i] = reg::Read(i2c + I2cConfigRegisters[i]);
+                }
+            }
+            sd_card_glue::ResetDriverState();
+            EnableI2c5();
+            sdmmc::impl::i2c_impl::SetRegisterAddress(sdmmc::impl::i2c_impl::Port_5, i2c);
+            sdmmc::impl::i2c_impl::Initialize(sdmmc::impl::i2c_impl::Port_5);
+
+            fn();
+
+            if (i2cWasUp) {
+                reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5, sourceI2c5);
+                for (size_t i = 0; i < std::size(I2cConfigRegisters); i++) {
+                    reg::Write(i2c + I2cConfigRegisters[i], i2cRegisters[i]);
+                }
+                reg::Write(i2c + I2cConfigLoad, BIT(0));
+                for (const u64 start = GetMicroSeconds(); (reg::Read(i2c + I2cConfigLoad) & BIT(0)) != 0 && GetMicroSeconds() - start < 10'000;) {
+                }
+            } else {
+                SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, true);
+                reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5, sourceI2c5);
+                SetCarBit(CLK_RST_CONTROLLER_CLK_ENB_H_SET, CLK_RST_CONTROLLER_CLK_ENB_H_CLR, CarI2c5Bit, (enbH & CarI2c5Bit) != 0);
+                SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, (rstH & CarI2c5Bit) != 0);
+            }
+        }
+
+        void Hide();
+
+        // From a trap of Horizon's, on its way to sleep (its other cores still running, its display already off): the
+        // framebuffer's 1GB identity-mapped (uncacheable; it stays so, SwapRam's session finds it mapped)
+        void ShowFromHorizon()
+        {
+            if (g_shown || !Enabled) {
+                return;
+            }
+            const uintptr_t fb = GetFrameBufferAddress();
+            if (fb == 0) {
+                return;
+            }
+            volatile u64 *table = reinterpret_cast<volatile u64 *>(MemoryMap::ttblVa);
+            if ((table[fb >> IdentityBlockShift] & 1) == 0) {
+                MemoryMap::MapIdentityBlock(fb, false);
+            }
+            WithBorrowedI2c5(Show);
+        }
+
+        // The same, for a sleep that doesn't switch after all: off again before the deep sleep goes on
+        void HideFromHorizon()
+        {
+            if (g_shown) {
+                WithBorrowedI2c5(Hide);
+            }
+        }
+
+        void Hide()
+        {
+            if (!g_shown) {
+                return;
+            }
+            g_shown = false;
+            const uintptr_t car = Car(), gpio = Gpio(), apb = ApbMisc();
+            const Saved &s = g_saved;
+
+            // As fusee's FinalizeDisplay: backlight, panel power, the display blocks in reset with their clocks off
+            reg::ClearBits(gpio + GpioPort6Out1, 0x1);
+            reg::Write(Pwm() + PWM_CONTROLLER_PWM_CSR, s.pwmCsr);
+            reg::ClearBits(gpio + GpioPort6Out1, 0x4);
+            util::WaitMicroSeconds(10'000);
+            reg::ClearBits(gpio + GpioPort3Out0, 0x2);
+            util::WaitMicroSeconds(10'000);
+            reg::ClearBits(gpio + GpioPort3Out0, 0x1);
+            util::WaitMicroSeconds(10'000);
+            reg::Write(Dsi() + sizeof(u32) * DSI_PAD_CONTROL_0,
+                       DSI_PAD_CONTROL_VS1_PULLDN_CLK | DSI_PAD_CONTROL_VS1_PULLDN(0xF) | DSI_PAD_CONTROL_VS1_PDIO_CLK | DSI_PAD_CONTROL_VS1_PDIO(0xF));
+            reg::Write(Dsi() + sizeof(u32) * DSI_POWER_CONTROL, 0);
+
+            // Then as Horizon left it: the display's resets and clocks (resets first; only the bits we touched: the
+            // SD card session's own, among others, aren't ours to undo), clock sources and PLLD, pins, LDO0, pad
+            // power, the display controller's memory client
+            constexpr u32 TouchedBits[std::size(CarBanks)] = {
+                BIT(27) | BIT(28) | BIT(17),    // L: DISP1, HOST1X, PWM
+                BIT(16) | BIT(24),              // H: DSI, MIPI_CAL
+                0,                              // U
+                0,                              // V
+                BIT(19),                        // W: DSIA_LP
+                BIT(17),                        // X: UART_FST_MIPI_CAL
+                0,                              // Y
+            };
+            for (size_t i = 0; i < std::size(CarBanks); i++) {
+                const uintptr_t rstSet = CarBanks[i].rstClr - 4, enbClr = CarBanks[i].enbSet + 4;
+                reg::Write(car + rstSet, s.carRst[i] & ~reg::Read(car + CarBanks[i].rst) & TouchedBits[i]);
+                reg::Write(car + enbClr, ~s.carEnb[i] & reg::Read(car + CarBanks[i].enb) & TouchedBits[i]);
+            }
+            for (size_t i = 0; i < std::size(CarRegisters); i++) { reg::Write(car + CarRegisters[i], s.car[i]); }
+            for (size_t i = 0; i < std::size(GpioRegisters); i++) { reg::Write(gpio + GpioRegisters[i], s.gpio[i]); }
+            for (size_t i = 0; i < std::size(PinmuxPads); i++) { reg::Write(apb + PinmuxPads[i], s.pinmux[i]); }
+            static_cast<void>(SetLdo0(s.ldo0));
+            if (s.dpdStatus != 0) {
+                sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_IO_DPD_REQ, 0xFFFFFFFFu, (2u << 30) | (s.dpdStatus & 0x3FFFFFFF));
+            }
+            if (s.dpd2Status != 0) {
+                sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_IO_DPD2_REQ, 0xFFFFFFFFu, (2u << 30) | (s.dpd2Status & 0x3FFFFFFF));
+            }
+            sd_card_glue::AccessSecureRegister(McPhysicalAddress + MC_CLIENT_HOTRESET_CTRL, HotResetDc, s.hotReset);
+            for (size_t i = 0; i < std::size(DcAsidRegisters); i++) {
+                sd_card_glue::AccessSecureRegister(DcAsidRegisters[i], 0xFFFFFFFFu, s.asid[i]);
+            }
+            static_cast<void>(SmmuSetDirectory(s.ptb));
+            DEBUG("EL2: status screen: off again\n");
+        }
+
+    }
+
+    void StatusScreenNote(const char *text, bool problem)
+    {
+        if (!status_screen::g_shown) {
+            status_screen::ShowFromHorizon();
+            status_screen::Line(1, "Thermosphere hot swap", 0xFF40C0FF);
+            status_screen::Line(2, "Going to sleep: FS lets go of the SD card");
+        }
+        status_screen::Log(text, problem ? 0xFF4040FF : 0xFFC0C0C0);
+    }
+
+    void StatusScreenOff()
+    {
+        status_screen::HideFromHorizon();
+    }
+
+    namespace {
+
+        u64 g_lastProgressUs;
+
+        void ShowTransferProgress(bool save, u32 role, size_t megabytesDone, size_t megabytesTotal, u64 startUs)
+        {
+            const u64 now = GetMicroSeconds();
+            if (now - g_lastProgressUs < 250'000 && megabytesDone != megabytesTotal) {
+                return;
+            }
+            g_lastProgressUs = now;
+            const u64 us = now - startUs;
+            char text[128];
+            std::sprintf(
+                text, "%s %c: %lu / %lu MB, %lu MB/s", save ? "Saving   " : "Restoring", role == 0 ? 'A' : 'B', megabytesDone,
+                megabytesTotal, us != 0 ? megabytesDone * 1'000'000ul / us : 0
+            );
+            status_screen::Line(save ? 4 : 6, text);
+            char bar[] = "[                                        ]";
+            for (size_t i = 0; megabytesTotal != 0 && i < 40 * megabytesDone / megabytesTotal; i++) {
+                bar[1 + i] = '#';
+            }
+            status_screen::Line(save ? 5 : 7, bar, 0xFF40C0FF);
+        }
+
     }
 
     void RestoreColdbootPowerState()
@@ -1961,6 +3213,148 @@ namespace ams::hvisor::platform {
             static_cast<void>(SaveLogToSwapFile(swapFile.sector, buffer));
         }
         Finalize(FinalState::PoweredOff);
+    }
+
+    SdCard::SwapResult SdCard::SwapRam(u32 saveRole, std::optional<u32> restoreRole)
+    {
+        ENSURE(!g_session.active && saveRole < 2 && (!restoreRole.has_value() || *restoreRole < 2));
+        if (!HotSwap::IsAlternateImageAvailable()) {
+            return SwapResult_NotSaved;
+        }
+        const HotSwapImageHeader &image = HotSwap::GetAlternateImageHeader();
+        const uintptr_t ramEnd = bootInfo.reservedMemoryAddress;
+        constexpr u32 headerAreaSectors = SwapFileHeader::SwapHeaderAreaSize / SectorSize;
+        if ((ramEnd - GuestRamStart) / SwapBlockSize > SwapMaxBlocks || (ramEnd - GuestRamStart) % SwapBlockSize != 0 ||
+            GetDmaBufferSize() < DmaReadStagingOffset + StagingRoom || RingSize() < 64 * SwapBlockSize) {
+            DEBUG("EL2: RAM swap: RAM up to 0x%lx is more than we keep track of, or the DMA window or the stash is too small\n", ramEnd);
+            return SwapResult_NotSaved;
+        }
+        if (restoreRole.has_value() && *restoreRole != saveRole && !g_stashImages[*restoreRole].valid) {
+            DEBUG("EL2: RAM swap: no image of instance %u to bring back\n", *restoreRole);
+            return SwapResult_NotSaved;
+        }
+        for (const u32 role : {saveRole, restoreRole.value_or(saveRole)}) {
+            if (image.swapFiles[role].sectorCount < headerAreaSectors + (ramEnd - DramStart) / SectorSize) {
+                DEBUG("EL2: RAM swap: swap file %u too small (%u sectors)\n", role, image.swapFiles[role].sectorCount);
+                return SwapResult_NotSaved;
+            }
+        }
+
+        // The last core, on Horizon's way to deep sleep: Horizon's SDMMC1 setup (ASID: physical addresses meanwhile)
+        // and its hold of SDMMC1 off memory (let through meanwhile) put back afterwards; the card, which FS powered
+        // down (see HotSwap's FsSleep), from scratch, and off again afterwards (FS identifies it on wake)
+        SetWatchdog(10);
+        ON_SCOPE_EXIT { SetWatchdog(0); };
+        constexpr uintptr_t AsidRegister = McPhysicalAddress + MC_SMMU_SDMMC1A_ASID;
+        constexpr uintptr_t HotResetCtrl = McPhysicalAddress + MC_CLIENT_HOTRESET_CTRL;
+        constexpr uintptr_t HotResetStatus = McPhysicalAddress + MC_CLIENT_HOTRESET_STATUS;
+        constexpr u32 Sdmmc1HotReset = BIT(29);
+        const auto asid = sd_card_glue::AccessSecureRegister(AsidRegister);
+        if (!asid.has_value() || !sd_card_glue::AccessSecureRegister(AsidRegister, 0xFFFFFFFFu, 0).has_value()) {
+            DEBUG("EL2: RAM swap: SDMMC1's ASID register is out of reach\n");
+            return SwapResult_NotSaved;
+        }
+        const bool heldOff = (sd_card_glue::AccessSecureRegister(HotResetCtrl).value_or(0) & Sdmmc1HotReset) != 0;
+        if (heldOff) {
+            sd_card_glue::AccessSecureRegister(HotResetCtrl, Sdmmc1HotReset, 0);
+        }
+        ON_SCOPE_EXIT {
+            sd_card_glue::AccessSecureRegister(AsidRegister, 0xFFFFFFFFu, *asid);
+            if (heldOff) {
+                sd_card_glue::AccessSecureRegister(HotResetCtrl, Sdmmc1HotReset, Sdmmc1HotReset);
+                bool held = false;
+                for (const u64 start = GetMicroSeconds(); !held && GetMicroSeconds() - start < 100'000;) {
+                    held = (sd_card_glue::AccessSecureRegister(HotResetStatus).value_or(0) & Sdmmc1HotReset) != 0;
+                }
+                DEBUG("EL2: RAM swap: SDMMC1 held off memory again: %s\n", held ? "yes" : "NO");
+            }
+        };
+
+        if (const Result result = Initialize(); R_FAILED(result)) {
+            DEBUG("EL2: RAM swap: the card didn't come up (0x%x)\n", result.GetValue());
+            return SwapResult_NotSaved;
+        }
+        ON_SCOPE_EXIT { Finalize(FinalState::PoweredOff); };
+
+        // The swap files as the boot chain made them this boot
+        const uintptr_t buffer = GetDmaBufferAddress();
+        // Development aid: how the swap went, into the booted instance's swap file (the log area SaveLogLive and
+        // DumpSavedLog use), whatever the deep sleep and the wake do afterwards
+        ON_SCOPE_EXIT {
+            DEBUG("EL2: RAM swap: saving our log to the card\n");
+            static_cast<void>(SaveLogToSwapFile(image.swapFiles[0].sector, buffer));
+        };
+        for (const u32 role : {saveRole, restoreRole.value_or(saveRole)}) {
+            const auto swapFile = image.swapFiles[role];
+            const Result result = Read(swapFile.sector, 1, buffer);
+            const auto *header = reinterpret_cast<const volatile SwapFileHeader *>(buffer);
+            if (R_FAILED(result) || header->magic != SwapFileHeader::Magic || header->role != role ||
+                header->nonce != image.swapNonce || header->sectorCount != swapFile.sectorCount) {
+                DEBUG("EL2: RAM swap: swap file %u header mismatch (0x%x)\n", role, result.GetValue());
+                return SwapResult_NotSaved;
+            }
+        }
+
+        // Horizon's RAM, cacheable (but in the 1GB the driver's buffers are in, which it maps uncacheable first),
+        // with Horizon's last dirty lines in it (this core's caches and the L2; the other cores are off)
+        MapIdentity(GuestRamStart, ramEnd - GuestRamStart, true);
+        cpu::CleanInvalidateAllDataCaches();
+
+        // That 1GB, cacheable, for the CPU (see CpuView); what went through it written back before it goes
+        g_cachedViewPa = util::AlignDown(GetDmaWindow(), 1ul << 30);
+        MemoryMap::MapAliasBlock(CachedViewVa, g_cachedViewPa, true);
+        ON_SCOPE_EXIT {
+            cpu::CleanInvalidateAllDataCaches();
+            MemoryMap::UnmapAliasBlock(CachedViewVa);
+            g_cachedViewPa = 0;
+        };
+
+        // On the screen meanwhile (off again before the card goes down, as Horizon's sleep left the display)
+        status_screen::Show();
+        ON_SCOPE_EXIT {
+            util::WaitMicroSeconds(1'500'000);
+            status_screen::Hide();
+        };
+        {
+            char text[96];
+            status_screen::Line(1, "Thermosphere hot swap", 0xFF40C0FF);
+            std::sprintf(
+                text, "%c (%s) -> %c (%s)", saveRole == 0 ? 'A' : 'B', saveRole == 0 ? "booted" : "other",
+                saveRole == 0 ? 'B' : 'A', restoreRole.has_value() ? "resumes" : "starts from scratch"
+            );
+            status_screen::Line(2, text);
+        }
+
+        // One pass that swaps them; for an instance swapping with itself, one that saves it, then one that brings it back
+        const size_t ramMegabytes = (ramEnd - GuestRamStart) >> 20;
+        const auto pass = [&](std::optional<u32> out, std::optional<u32> in) -> Result {
+            ConveyorStats stats;
+            const u64 t = GetMicroSeconds();
+            const Result result = RunConveyor(out, in, ramEnd, stats);
+            const u64 us = GetMicroSeconds() - t;
+            DEBUG(
+                "EL2: RAM swap: %lu MB of RAM in %lu ms; instance %d out: %lu MB (%lu to the card), instance %d in: %lu MB "
+                "(%lu from the card): 0x%x\n", ramMegabytes, us / 1000, out.has_value() ? static_cast<int>(*out) : -1,
+                (stats.savedRing + stats.savedCard) >> 20, stats.savedCard >> 20, in.has_value() ? static_cast<int>(*in) : -1,
+                (stats.restoredRing + stats.restoredCard) >> 20, stats.restoredCard >> 20, result.GetValue()
+            );
+            return result;
+        };
+        const bool self = restoreRole == saveRole;
+        Result result = pass(saveRole, self ? std::nullopt : restoreRole);
+        if (self && R_SUCCEEDED(result)) {
+            result = pass(std::nullopt, restoreRole);
+        }
+        // What we zeroed and decompressed into RAM
+        cpu::CleanInvalidateAllDataCaches();
+        if (R_SUCCEEDED(result)) {
+            status_screen::Line(9, restoreRole.has_value() ? "Done: the other instance resumes on wake" : "Done: the other instance starts on wake", 0xFF40FF40);
+            return SwapResult_Done;
+        }
+        // Only saving leaves RAM as it was; anything coming back over it, part one, part the other
+        const bool untouched = !restoreRole.has_value() || (self && !g_stashImages[saveRole].valid);
+        status_screen::Line(9, untouched ? "Saving failed: waking up as before" : "Both images lost", 0xFF4040FF);
+        return untouched ? SwapResult_NotSaved : SwapResult_Lost;
     }
 
     u64 SdCard::SaveLogLive(u32 excludedCores, bool coldbootArea)

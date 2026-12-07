@@ -119,6 +119,10 @@ namespace ams::hvisor::platform {
             // The same, saving the primary guest's RAM (at most maxBytes) into that swap file and comparing. LiveTestResult.
             static u64 RunRamSaveTest(u64 maxBytes);
 
+            // Horizon stopped meanwhile: what the primary guest's RAM holds (zero and uniform pages; LZ4 on 1GB of the
+            // rest, its ratio and speed), into our log. LiveTestResult.
+            static u64 RunRamContentProbe();
+
             // The only core left, in the primary guest's CPU_SUSPEND for deep sleep: wakes the card Horizon put to sleep,
             // reads it, puts it back to sleep, as far as the stage set says (off until then). See the .cpp.
             static void RunSleepEntryTest();
@@ -156,6 +160,24 @@ namespace ams::hvisor::platform {
             // From now on: what SaveLogToSwapFile saves starts here at the earliest (on wake: not the previous boot's
             // log, which holds the saved log it printed itself, but this boot's)
             static void MarkLogSaveStart();
+
+            /*
+                Hot swap. The last core, from Horizon's system suspend (CPU_SUSPEND at power level 2), FS's caches of the
+                card dropped and the card powered down (see HotSwap's FsSleep): the RAM of the instance going to sleep
+                (from its kernel's start up to what's set aside for us; saveRole: 0 for the booted instance, 1 for the
+                other) into the stash, block by block, as the RAM of restoreRole, if any, comes back from it over the
+                same RAM (the same role: saved, then back); what doesn't fit in the stash goes to the instance's swap
+                file on the card. The card is powered down again afterwards.
+                    - Done: as asked;
+                    - NotSaved: RAM untouched (the one going to sleep wakes up as usual);
+                    - Lost: neither's RAM is whole.
+            */
+            enum SwapResult : u32 {
+                SwapResult_Done,
+                SwapResult_NotSaved,
+                SwapResult_Lost,
+            };
+            static SwapResult SwapRam(u32 saveRole, std::optional<u32> restoreRole);
 #endif
     };
 

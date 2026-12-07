@@ -78,6 +78,11 @@ typedef struct {
     uintptr_t fs_core;
     uintptr_t sd_detach;
     uintptr_t fat_discard_caches;
+    // Vtables (what an object's first word points to): the SD card's FatFileSystem (a subclass of it, its own
+    // fields past FatFileSystem's), and the wrapper the mounted SD FAT list holds it in (its lock at +0x18, the
+    // FatFileSystem at +0x8)
+    uintptr_t fat_vtable;
+    uintptr_t fat_wrapper_vtable;
     // PrFILE2 (FAT library)
     uintptr_t pf_semaphore;
     uintptr_t pf_context_enter;

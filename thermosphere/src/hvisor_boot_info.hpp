@@ -30,8 +30,8 @@ namespace ams::hvisor {
         Memory for the secondary guests (and us, if requiredMemorySize isn't 0) has to be set aside by
         the loader, and hidden from the primary guest. Layout of that memory, in order: what we need
         (requiredMemorySize), each secondary guest's RAM (secondaryGuestMemorySize each), the alternate
-        area (alternateAreaSize), the DMA window (dmaWindowSize). The loader may also leave it out
-        (reservedMemorySize = 0), in which case no secondary guest is started.
+        area (alternateAreaSize), the stash (stashSize), the DMA window (dmaWindowSize). The loader may also
+        leave it out (reservedMemorySize = 0), in which case no secondary guest is started.
 
         The loader has devices kept out of all of that memory but the DMA window, which is at its very end
         (reservedMemoryAddress + reservedMemorySize - dmaWindowSize): only buffers devices have to reach go
@@ -82,9 +82,13 @@ namespace ams::hvisor {
         // +0x60: where in DRAM (below 4GB) the loader left the other Horizon instance's image (which carries its
         // own header and size), to be copied to the alternate area on coldboot; 0 if none.
         u64 alternateImageAddress;
+
+        // +0x68: size of the stash (see above), multiple of 2MB, 0 if there's no hot swap: the instances' RAM images
+        // while they're asleep (see SdCard::SwapRam)
+        u64 stashSize;
     };
     static_assert(std::is_standard_layout_v<BootInfo>);
-    static_assert(sizeof(BootInfo) == 0x60);
+    static_assert(sizeof(BootInfo) == 0x68);
 
     // start.s
     extern BootInfo bootInfo;

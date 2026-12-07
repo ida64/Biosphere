@@ -62,7 +62,7 @@
 
 // FS objects (FatFileSystem, FS core, SD card manager, mounted SD FAT list node)
 #define FAT_LOCK                  0x08
-#define FAT_DRIVE                 0x10
+#define FAT_CONTEXT_DRIVE         0x08 // in the cache context (FAT_CACHE_CONTEXT): the PrFILE2 drive
 #define FAT_CACHE_CONTEXT         0x30
 #define FAT_VTABLE_SYNC           (0x90 / 8)
 #define CORE_SD_CREATOR           0x10
@@ -74,6 +74,7 @@
 #define FAT_NODE_NEXT             1
 #define FAT_NODE_FAT              3
 #define FAT_NODE_CONTROL_BLOCK    4
+#define FAT_WRAPPER_INNER         0x08
 #define THREAD_CONTEXT_FLAGS      0x20
 #define THREAD_CONTEXT_FLAG_SD    4 // what fsp-srv DetachSdCard sets around the call
 #define STORAGE_VTABLE_READ       2
@@ -93,6 +94,7 @@ typedef u32 (*_hs_fat_discard_caches)(void *context, bool locked);
 typedef u32 (*_hs_fat_sync)(void *fat);
 typedef u32 (*_hs_pf_context)(void);
 typedef u32 (*_hs_sdmmc_call)(void);
+typedef void (*_hs_sdmmc_void)(void);
 typedef u32 (*_hs_sdmmc_get_cid)(void *buf, u64 size);
 typedef u32 (*_hs_storage_read)(void *storage, s64 offset, void *buf, u64 size);
 typedef void (*_hs_vfunc)(void *object);
@@ -225,38 +227,74 @@ static void _shared_ptr_release(void *control_block)
     }
 }
 
+// The FatFileSystem an object of the mounted SD FAT list is, or wraps (FS's wrapper: the FatFileSystem at +0x8),
+// NULL for anything else.
+static void *_resolve_fat(void *object)
+{
+    for (int depth = 0; object != NULL && depth < 4; depth++)
+    {
+        uintptr_t vtable = *(uintptr_t *)object;
+        if (vtable == (uintptr_t)HS_ADDR(hs_offsets->fat_vtable))
+            return object;
+        if (vtable != (uintptr_t)HS_ADDR(hs_offsets->fat_wrapper_vtable))
+            return NULL;
+        object = *(void **)((u8 *)object + FAT_WRAPPER_INNER);
+    }
+    return NULL;
+}
+
 // Pins every FatFileSystem of the mounted SD FAT list (as FS's own sync does). Returns how many it pinned;
 // total: how many the list has.
 static u32 _pin_volumes(hotswap_pin_t *pins, u32 *total)
 {
     u8 *holder = *(u8 **)(HS_ADDR(hs_offsets->fs_core) + CORE_SD_FAT_LIST);
     u32 count = 0;
+    hotswap_line_t line;
 
     *total = 0;
+    _line_init(&line, "pin: list ");
+    _line_hex(&line, (uintptr_t)holder - hs_base);
+    _line_log(&line);
     if (holder == NULL)
         return 0;
 
     HS_FUNC(_hs_lock, sdk_mutex_lock)(holder);
+    hotswap_log("pin: list locked");
     for (void **node = *(void ***)(holder + FAT_LIST_FIRST); node != (void **)(holder + FAT_LIST_SENTINEL); node = (void **)node[FAT_NODE_NEXT])
     {
-        if (node[FAT_NODE_CONTROL_BLOCK] == NULL)
+        if (node[FAT_NODE_CONTROL_BLOCK] == NULL || node[FAT_NODE_FAT] == NULL)
             continue;
 
         void *control_block = HS_FUNC(_hs_weak_ptr_lock, weak_ptr_lock)(node[FAT_NODE_CONTROL_BLOCK]);
         if (control_block == NULL)
             continue;
 
-        if (node[FAT_NODE_FAT] != NULL && count < HOTSWAP_MAX_VOLUMES)
+        // Pinned (the node's object alive): what it holds
+        void *fat = _resolve_fat(node[FAT_NODE_FAT]);
+        if (fat == NULL)
         {
-            pins[count].fat = node[FAT_NODE_FAT];
+            u8 *object = node[FAT_NODE_FAT];
+            _line_init(&line, "pin: not FAT, vt ");
+            _line_hex(&line, *(uintptr_t *)object - hs_base);
+            if (*(uintptr_t *)object == (uintptr_t)HS_ADDR(hs_offsets->fat_wrapper_vtable) &&
+                *(void **)(object + FAT_WRAPPER_INNER) != NULL)
+            {
+                _line_str(&line, " in ");
+                _line_hex(&line, **(uintptr_t **)(object + FAT_WRAPPER_INNER) - hs_base);
+            }
+            _line_log(&line);
+        }
+        else
+            (*total)++;
+
+        if (fat != NULL && count < HOTSWAP_MAX_VOLUMES)
+        {
+            pins[count].fat = fat;
             pins[count].control_block = control_block;
             count++;
         }
         else
             _shared_ptr_release(control_block);
-
-        if (node[FAT_NODE_FAT] != NULL)
-            (*total)++;
     }
     HS_FUNC(_hs_lock, sdk_mutex_unlock)(holder);
 
@@ -312,9 +350,13 @@ static u32 _scan_volume(u8 *vol, u32 *open_files)
 
     *open_files = 0;
 
+    hotswap_log("scan: semaphore");
     HS_FUNC(_hs_lock, semaphore_acquire)(semaphore);
+    hotswap_log("scan: context");
     HS_FUNC(_hs_pf_context, pf_context_enter)();
+    hotswap_log("scan: volume lock");
     HS_FUNC(_hs_lock, pf_volume_lock)(vol_lock);
+    hotswap_log("scan: locked");
 
     if (*(vol + hs_offsets->pf_vol_flags) & PF_VOL_FLAGS_ATTACHED)
     {
@@ -407,10 +449,15 @@ static u64 _sleep_volume(void *fat, hotswap_volume_t *volume)
 {
     u64 reason = HOTSWAP_SLEEP_OK;
     void *fat_lock = (u8 *)fat + FAT_LOCK;
-    char drive = **(char **)((u8 *)fat + FAT_DRIVE);
+    hotswap_line_t line;
+
+    // The PrFILE2 drive, as FS's own cache discard takes it (see fat_discard_caches)
+    char drive = *(char *)(*(u8 **)((u8 *)fat + FAT_CACHE_CONTEXT) + FAT_CONTEXT_DRIVE);
+    _line_init(&line, "sleep: drive ");
+    _line_hex(&line, (u8)drive);
+    _line_log(&line);
     u8 *vol = _pf_volume(drive);
     u32 open_files, dirty, rc;
-    hotswap_line_t line;
 
     memset(volume, 0, sizeof(*volume));
     volume->fat = fat;
@@ -424,6 +471,11 @@ static u64 _sleep_volume(void *fat, hotswap_volume_t *volume)
         return HOTSWAP_CODE(HOTSWAP_SLEEP_BAD_VOLUME, (u8)drive);
     }
 
+    _line_init(&line, "sleep: volume ");
+    _line_char(&line, drive);
+    _line_str(&line, " fat lock, PrFILE2 volume ");
+    _line_hex(&line, (uintptr_t)vol - hs_base);
+    _line_log(&line);
     HS_FUNC(_hs_lock, sdk_mutex_lock)(fat_lock);
     dirty = _scan_volume(vol, &open_files);
     HS_FUNC(_hs_lock, sdk_mutex_unlock)(fat_lock);
@@ -490,6 +542,12 @@ static u64 _sleep_volumes(void)
     u64 reason = HOTSWAP_SLEEP_OK;
     u32 total;
     u32 count = _pin_volumes(pins, &total);
+    hotswap_line_t line;
+    _line_init(&line, "pin: volumes ");
+    _line_dec(&line, count);
+    _line_str(&line, " of ");
+    _line_dec(&line, total);
+    _line_log(&line);
 
     hs_volume_count = count;
     for (u32 i = 0; i < count; i++)
@@ -535,8 +593,9 @@ static u64 _power_down(void)
                 deactivate_reason = sdmmc_hotswap_sleep(true);
             else
             {
-                rc = HS_FUNC(_hs_sdmmc_call, sdmmc_sd_deactivate)();
-                deactivate_reason = rc ? HOTSWAP_CODE(HOTSWAP_SLEEP_DEACTIVATE_FAILED, rc) : HOTSWAP_SLEEP_OK;
+                // Returns nothing (FS's own callers don't look at w0)
+                HS_FUNC(_hs_sdmmc_void, sdmmc_sd_deactivate)();
+                deactivate_reason = HOTSWAP_SLEEP_OK;
             }
             if (reason == HOTSWAP_SLEEP_OK)
                 reason = deactivate_reason;
@@ -562,7 +621,12 @@ static u64 _power_down(void)
 uint64_t hotswap_sleep_hook(void *arg)
 {
     hotswap_line_t line;
+    hotswap_log("sleep: syncing the SD volumes");
     u64 reason = _sleep_volumes();
+    _line_init(&line, "sleep: volumes ");
+    _line_hex(&line, reason);
+    _line_str(&line, ", powering the card down");
+    _line_log(&line);
     u64 power_reason = _power_down();
     if (reason == HOTSWAP_SLEEP_OK)
         reason = power_reason;

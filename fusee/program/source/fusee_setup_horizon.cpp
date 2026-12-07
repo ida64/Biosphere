@@ -947,17 +947,18 @@ namespace ams::nxboot {
                 ShowFatalError("Hot swap: the other Horizon instance runs another firmware than this one!\n");
             }
 
-            /* Its initial processes. A replacement for FS (sdmc:/atmosphere/kips) only goes to a sysMMC instance: */
-            /* an emuMMC instance needs the console's own FS, for emummc to go into. */
+            /* Its initial processes, emummc in FS whether it's an emuMMC instance or not (it carries FS's hot swap */
+            /* hooks). A replacement for FS (sdmc:/atmosphere/kips) only goes to a sysMMC instance: an emuMMC */
+            /* instance needs the console's own FS, for emummc to emulate in. */
             const u8 * const package2 = LoadPackage2();
             ResetStratosphereConfiguration();
-            const u32 fs_version = ConfigureStratosphere(package2, target_firmware, g_hot_swap_is_emummc, nogc_enabled, !g_hot_swap_is_emummc);
+            const u32 fs_version = ConfigureStratosphere(package2, target_firmware, true, nogc_enabled, !g_hot_swap_is_emummc);
             g_hot_swap_emummc_cfg.base_cfg.fs_version = fs_version;
 
             /* The image. */
             auto * const header = reinterpret_cast<HotSwapImageHeader *>(HotSwapImageStagingAddress);
             u8 * const payload  = reinterpret_cast<u8 *>(HotSwapImageStagingAddress + HotSwapImageHeader::HeaderSize);
-            const u32 payload_size = ComposeKernelPayload(payload, target_firmware, g_hot_swap_is_emummc);
+            const u32 payload_size = ComposeKernelPayload(payload, target_firmware, true);
             if (HotSwapImageHeader::HeaderSize + payload_size > GetHotSwapAreaSize()) {
                 ShowFatalError("Hot swap: the other Horizon instance's image is too big (0x%08" PRIx32 ")!\n", payload_size);
             }
@@ -1014,9 +1015,11 @@ namespace ams::nxboot {
             BuildHotSwapImage(soc_type, target_firmware, nogc_enabled);
         }
 
-        /* Decide what KIPs/patches we're loading. */
+        /* Decide what KIPs/patches we're loading. With hot swap, emummc goes into FS whether this instance is an */
+        /* emuMMC one or not: it carries FS's hot swap hooks (it emulates nothing for a sysMMC instance). */
         ResetStratosphereConfiguration();
-        const auto fs_version = ConfigureStratosphere(package2, target_firmware, emummc_enabled, nogc_enabled, true);
+        const bool inject_emummc = emummc_enabled || g_hot_swap_configured;
+        const auto fs_version = ConfigureStratosphere(package2, target_firmware, inject_emummc, nogc_enabled, true);
 
         /* Setup exosphere. */
         const bool hypervisor_enabled = ConfigureExosphere(soc_type, target_firmware, emummc_enabled, fs_version);
@@ -1025,7 +1028,7 @@ namespace ams::nxboot {
         StartCpu();
 
         /* Build modified package2. */
-        RebuildPackage2(target_firmware, emummc_enabled, hypervisor_enabled);
+        RebuildPackage2(target_firmware, inject_emummc, hypervisor_enabled);
 
         /* And tell the hypervisor in it where the other instance's image is. */
         if (g_hot_swap_configured && hypervisor_enabled) {
