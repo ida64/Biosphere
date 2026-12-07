@@ -105,26 +105,38 @@ namespace ams::hvisor {
             static bool HandleSecureMonitorCall(ExceptionStackFrame *frame, u32 smcId, u32 functionId);
 
             /*
-                What the code we put into both instances' FS (see emummc) tells us, from the primary guest (secure
-                monitor calls from FS, x0 = function id; they return x0 = 0):
-                    - FsSleep:  x0 = 0xC6000010, x1 = 0 if FS dropped its SD caches and powered the card down on its
-                                way to sleep (so that the other instance may use the card), else why not.
-                    - FsWake:   x0 = 0xC6000011, x1 = 0 if FS took the card back on wake and found it as it left it,
-                                else what it found and did.
-                    - Log:      x0 = 0xC6000012, x1 to x6 = up to 48 characters for our log (NUL-padded).
+                What the code we put into both instances' FS (see emummc) and their kernel (mesosphere) tell us, from
+                the primary guest (secure monitor calls, x0 = function id; they return x0 = 0):
+                    - FsSleep:    x0 = 0xC6000010, x1 = 0 if FS dropped its SD caches and powered the card down on its
+                                  way to sleep (so that the other instance may use the card), else why not.
+                    - FsWake:     x0 = 0xC6000011, x1 = 0 if FS took the card back on wake and found it as it left it,
+                                  else what it found and did.
+                    - Log:        x0 = 0xC6000012, x1 to x6 = up to 48 characters for our log (NUL-padded).
+                    - FreeMemory: x0 = 0xC6000013, from the kernel on its way to deep sleep, the other cores off: x1 =
+                                  physical address of a bitmap, bit N set when the x3 bytes at x2 + N * x3 are free (their
+                                  contents don't matter), x4 = its number of bits. For that sleep only.
                 Whether hot swap is on, FS asks with configuration item HotSwapConfigItem (bit 0 of the answer).
             */
-            static constexpr u32 FsSleepFunctionId = 0xC6000010;
-            static constexpr u32 FsWakeFunctionId  = 0xC6000011;
-            static constexpr u32 LogFunctionId     = 0xC6000012;
+            static constexpr u32 FsSleepFunctionId    = 0xC6000010;
+            static constexpr u32 FsWakeFunctionId     = 0xC6000011;
+            static constexpr u32 LogFunctionId        = 0xC6000012;
+            static constexpr u32 FreeMemoryFunctionId = 0xC6000013;
             static constexpr u64 HotSwapConfigItem = 65103;
 
-            static bool IsFsFunction(u32 functionId)
+            static bool IsHotSwapFunction(u32 functionId)
             {
-                return functionId >= FsSleepFunctionId && functionId <= LogFunctionId;
+                return functionId >= FsSleepFunctionId && functionId <= FreeMemoryFunctionId;
             }
 
-            static void HandleFsCall(ExceptionStackFrame *frame, u32 functionId);
+            static void HandleCall(ExceptionStackFrame *frame, u32 functionId);
+
+            // A FreeMemory call's report (see above), as the kernel gave it
+            struct FreeMemoryReport {
+                uintptr_t bitmapAddress;
+                uintptr_t base;
+                size_t blockSize;
+                size_t numBlocks;
+            };
 
             // What FS reported on its way to the sleep we're waking from: 0 if it's safe to let the other instance
             // have the SD card, empty if it said nothing (hot swap not set up in that FS)

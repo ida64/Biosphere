@@ -422,6 +422,44 @@ namespace ams::kern::board::nintendo::nx {
             cpu::InvalidateEntireTlb();
         }
 
+        /* NOTE: Atmosphere extension. Under thermosphere, which may save and restore all of RAM across a sleep (its hot */
+        /* swap), the DRAM blocks entirely free in the page heaps, which it may leave out: their contents don't matter. */
+        constexpr size_t FreeMemoryBlockSize  = 64_KB;
+        constexpr size_t FreeMemoryCoverage   = 8_GB;
+        constexpr size_t FreeMemoryNumBlocks  = FreeMemoryCoverage / FreeMemoryBlockSize;
+        constexpr size_t FreeMemoryBitmapSize = FreeMemoryNumBlocks / BITSIZEOF(u8);
+        static_assert(util::IsAligned(FreeMemoryBitmapSize, PageSize));
+
+        /* Its bitmap, from the system pool (physically contiguous), once; none if that fails (nothing is reported then). */
+        KPhysicalAddress AllocateFreeMemoryBitmap() {
+            return Kernel::GetMemoryManager().AllocateAndOpenContinuous(FreeMemoryBitmapSize / PageSize, 1, KMemoryManager::EncodeOption(KMemoryManager::Pool_System, KMemoryManager::Direction_FromFront));
+        }
+
+        /* On core 0, the other cores off: nothing else touches the page heaps. */
+        void ReportFreeMemory(KPhysicalAddress bitmap_phys_addr) {
+            if (bitmap_phys_addr == Null<KPhysicalAddress>) {
+                return;
+            }
+
+            u64 * const bitmap = GetPointer<u64>(KPageTable::GetHeapVirtualAddress(bitmap_phys_addr));
+            std::memset(bitmap, 0, FreeMemoryBitmapSize);
+            const uintptr_t base = GetInteger(MainMemoryAddress);
+            Kernel::GetMemoryManager().ForEachFreeBlock([&](KPhysicalAddress address, size_t size) {
+                const uintptr_t start = GetInteger(address), end = start + size;
+                if (start < base) {
+                    return;
+                }
+                const size_t first = util::AlignUp(start - base, FreeMemoryBlockSize) / FreeMemoryBlockSize;
+                const size_t last  = std::min((end - base) / FreeMemoryBlockSize, FreeMemoryNumBlocks);
+                for (size_t i = first; i < last; ++i) {
+                    bitmap[i / BITSIZEOF(u64)] |= static_cast<u64>(1) << (i % BITSIZEOF(u64));
+                }
+            });
+            cpu::StoreDataCacheForInitArguments(bitmap, FreeMemoryBitmapSize);
+
+            smc::ReportFreeMemoryToHypervisor(GetInteger(bitmap_phys_addr), base, FreeMemoryBlockSize, FreeMemoryNumBlocks);
+        }
+
     }
 
     void KSleepManager::Initialize() {
@@ -482,6 +520,9 @@ namespace ams::kern::board::nintendo::nx {
             MESOSPHERE_ABORT_UNLESS(Kernel::GetKernelPageTable().GetPhysicalAddress(std::addressof(start_core_phys_addr), KProcessAddress(&::ams::kern::init::StartOtherCore)));
             MESOSPHERE_ABORT_UNLESS(Kernel::GetKernelPageTable().GetPhysicalAddress(std::addressof(init_args_phys_addr), KProcessAddress(init_args)));
         }
+
+        /* NOTE: Atmosphere extension: see ReportFreeMemory. */
+        const KPhysicalAddress free_memory_bitmap_phys_addr = core_id == 0 ? AllocateFreeMemoryBitmap() : Null<KPhysicalAddress>;
 
         const u64 target_core_mask = (1ul << core_id);
 
@@ -562,6 +603,9 @@ namespace ams::kern::board::nintendo::nx {
                 } else {
                     /* Wait for all other cores to be powered off. */
                     WaitOtherCpuPowerOff();
+
+                    /* NOTE: Atmosphere extension: which memory is free, for thermosphere's hot swap. */
+                    ReportFreeMemory(free_memory_bitmap_phys_addr);
 
                     /* If we're using the legacy lps driver, enable suspend. */
                     if (use_legacy_lps_driver) {

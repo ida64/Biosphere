@@ -17,6 +17,7 @@
 #pragma once
 
 #include "../../defines.hpp"
+#include "../../hvisor_hot_swap.hpp"
 
 #include <vapours/results.hpp>
 
@@ -167,7 +168,8 @@ namespace ams::hvisor::platform {
                 (from its kernel's start up to what's set aside for us; saveRole: 0 for the booted instance, 1 for the
                 other) into the stash, block by block, as the RAM of restoreRole, if any, comes back from it over the
                 same RAM (the same role: saved, then back); what doesn't fit in the stash goes to the instance's swap
-                file on the card. The card is powered down again afterwards.
+                file on the card. The card is powered down again afterwards. With freeMemory (its kernel's report for
+                this sleep), the blocks free there are left out, and left as they are when it comes back.
                     - Done: as asked;
                     - NotSaved: RAM untouched (the one going to sleep wakes up as usual);
                     - Lost: neither's RAM is whole.
@@ -177,7 +179,7 @@ namespace ams::hvisor::platform {
                 SwapResult_NotSaved,
                 SwapResult_Lost,
             };
-            static SwapResult SwapRam(u32 saveRole, std::optional<u32> restoreRole);
+            static SwapResult SwapRam(u32 saveRole, std::optional<u32> restoreRole, const HotSwap::FreeMemoryReport *freeMemory);
 #endif
     };
 

@@ -113,6 +113,10 @@ namespace ams::kern::board::nintendo::nx::smc {
     bool ReadWriteRegister(u32 *out, ams::svc::PhysicalAddress address, u32 mask, u32 value);
     void ConfigureCarveout(size_t which, uintptr_t address, size_t size);
 
+    /* NOTE: Atmosphere extension. Under thermosphere, which memory is free (bitmap at bitmap_address: bit N set when the */
+    /* block_size bytes at base + N * block_size are), for its hot swap to leave out; false when not under thermosphere. */
+    bool ReportFreeMemoryToHypervisor(ams::svc::PhysicalAddress bitmap_address, ams::svc::PhysicalAddress base, size_t block_size, size_t num_blocks);
+
     bool SetConfig(ConfigItem config_item, u64 value);
 
     void ShowError(u32 color);

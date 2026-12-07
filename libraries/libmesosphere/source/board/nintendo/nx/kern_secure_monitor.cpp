@@ -49,6 +49,9 @@ namespace ams::kern::board::nintendo::nx::smc {
 
             /* NOTE: Atmosphere extension for mesosphere. This ID is subject to change at any time. */
             FunctionId_SetConfig           = 0xC3000409,
+
+            /* NOTE: Atmosphere extension, answered by thermosphere (its hot swap), not the secure monitor. */
+            FunctionId_ThermosphereReportFreeMemory = 0xC6000013,
         };
 
         constexpr size_t GenerateRandomBytesSizeMax = sizeof(::ams::svc::lp64::SecureMonitorArguments) - sizeof(::ams::svc::lp64::SecureMonitorArguments{}.r[0]);
@@ -198,6 +201,21 @@ namespace ams::kern::board::nintendo::nx::smc {
 
         /* Access the register. */
         return ReadWriteRegisterImpl(out, address, mask, value);
+    }
+
+    bool ReportFreeMemoryToHypervisor(ams::svc::PhysicalAddress bitmap_address, ams::svc::PhysicalAddress base, size_t block_size, size_t num_blocks) {
+        /* Disable interrupts. */
+        KScopedInterruptDisable di;
+
+        /* Only thermosphere answers this config item (the secure monitor would abort on the call that follows). */
+        u64 reserved_size;
+        if (!TryGetConfigImpl(std::addressof(reserved_size), 1, ConfigItem::ThermosphereReservedMemorySize)) {
+            return false;
+        }
+
+        ams::svc::lp64::SecureMonitorArguments args = { { FunctionId_ThermosphereReportFreeMemory, bitmap_address, base, block_size, num_blocks } };
+        ::ams::kern::arch::arm64::smc::SecureMonitorCall<SmcId_Supervisor>(args.r);
+        return static_cast<SmcResult>(args.r[0]) == SmcResult::Success;
     }
 
     void ConfigureCarveout(size_t which, uintptr_t address, size_t size) {

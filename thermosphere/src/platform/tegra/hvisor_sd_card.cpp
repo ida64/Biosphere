@@ -2211,10 +2211,12 @@ namespace ams::hvisor::platform {
 
         /*
             Hot swap (see SdCard::SwapRam): an instance's RAM image, in 64KB blocks from GuestRamStart, each
-            LZ4-compressed (raw when that isn't smaller, nothing when it's all zeroes), kept in the stash (see
-            BootInfo::stashSize):
-                - the two instances' indexes (SwapIndexBytes each: each block's size, 0 for zeroes, SwapBlockSize for raw);
+            LZ4-compressed (raw when that isn't smaller, nothing when it's all zeroes or free in its kernel), kept in the
+            stash (see BootInfo::stashSize):
+                - the two instances' indexes (SwapIndexBytes each: each block's size, 0 for zeroes, SwapBlockSize for raw,
+                  SwapFreeBlock for free ones, left as they are when it comes back);
                 - a scratch block;
+                - the free map (StashFreeMapBytes: a bit per block, from the kernel's report, see SwapRam);
                 - the ring (StashRingOffset on): the images' blocks, in order, none wrapping around its end (one that
                   wouldn't fit before it starts at its start instead, see RingPlace).
             The conveyor (see RunConveyor) swaps two instances in place, block by block: the one going to sleep's block
@@ -2229,7 +2231,11 @@ namespace ams::hvisor::platform {
         constexpr size_t SwapMaxBlocks = 65536;                    // 4GB
         constexpr size_t SwapIndexBytes = SwapMaxBlocks * sizeof(u32);
         constexpr size_t StashScratchOffset = 2 * SwapIndexBytes;
-        constexpr size_t StashRingOffset = StashScratchOffset + SwapBlockSize;
+        constexpr size_t StashFreeMapOffset = StashScratchOffset + SwapBlockSize;
+        constexpr size_t StashFreeMapBytes = SwapMaxBlocks / BITSIZEOF(u64) * sizeof(u64);
+        constexpr size_t StashRingOffset = StashFreeMapOffset + SwapBlockSize;
+        static_assert(StashFreeMapBytes <= SwapBlockSize);
+        constexpr u32 SwapFreeBlock = 0xFFFFFFFFu;
         constexpr size_t StagingSize = 2 << 20;
         constexpr size_t StagingRoom = StagingSize + SwapBlockSize + 2 * SdCard::SectorSize;
         constexpr size_t DmaWriteStagingOffset = 512 * 1024;
@@ -2376,15 +2382,16 @@ namespace ams::hvisor::platform {
         }
 
         struct ConveyorStats {
-            u64 savedRing, savedCard, restoredRing, restoredCard;
+            u64 savedRing, savedCard, restoredRing, restoredCard, freeBlocks;
         };
 
         /*
             In a session from scratch, RAM mapped cacheable (see CpuView): saveRole's image from RAM into the stash and
             restoreRole's (in it) back into RAM, block by block (see above); either may be absent, they can't be the
-            same. A failure with restoreRole leaves RAM part one, part the other.
+            same. With freeMap (a bit per block), saveRole's blocks set there are left out. A failure with restoreRole
+            leaves RAM part one, part the other.
         */
-        Result RunConveyor(std::optional<u32> saveRole, std::optional<u32> restoreRole, uintptr_t ramEnd, ConveyorStats &stats)
+        Result RunConveyor(std::optional<u32> saveRole, std::optional<u32> restoreRole, uintptr_t ramEnd, const u64 *freeMap, ConveyorStats &stats)
         {
             ENSURE(!saveRole.has_value() || !restoreRole.has_value() || *saveRole != *restoreRole);
             const HotSwapImageHeader &header = HotSwap::GetAlternateImageHeader();
@@ -2478,24 +2485,31 @@ namespace ams::hvisor::platform {
                 size_t outSize = 0;
                 u8 *outData = nullptr;
                 if (out != nullptr) {
-                    if (!IsZero(pa, SwapBlockSize)) {
-                        const u64 head = inAtHead ? inPosition : g_ringHead;
-                        const u64 place = RingPlace(g_ringTail, SwapBlockSize, ringSize);
-                        const bool inRing = out->firstCardBlock == blocks && place + SwapBlockSize - head <= ringSize;
-                        outData = inRing ? ring + place % ringSize : scratch;
-                        outSize = Lz4Compress(ram, SwapBlockSize, outData, SwapBlockSize - 1, g_lz4Table);
-                        if (outSize == 0) {
-                            std::memcpy(outData, ram, SwapBlockSize);
-                            outSize = SwapBlockSize;
+                    if (freeMap != nullptr && ((freeMap[b / BITSIZEOF(u64)] >> (b % BITSIZEOF(u64))) & 1) != 0) {
+                        outIndex[b] = SwapFreeBlock;
+                        stats.freeBlocks++;
+                    } else {
+                        if (!IsZero(pa, SwapBlockSize)) {
+                            const u64 head = inAtHead ? inPosition : g_ringHead;
+                            const u64 place = RingPlace(g_ringTail, SwapBlockSize, ringSize);
+                            const bool inRing = out->firstCardBlock == blocks && place + SwapBlockSize - head <= ringSize;
+                            outData = inRing ? ring + place % ringSize : scratch;
+                            outSize = Lz4Compress(ram, SwapBlockSize, outData, SwapBlockSize - 1, g_lz4Table);
+                            if (outSize == 0) {
+                                std::memcpy(outData, ram, SwapBlockSize);
+                                outSize = SwapBlockSize;
+                            }
                         }
+                        outIndex[b] = static_cast<u32>(outSize);
                     }
-                    outIndex[b] = static_cast<u32>(outSize);
                 }
 
                 // In, over it
                 if (in != nullptr) {
                     const size_t size = inIndex[b];
-                    if (size == 0) {
+                    if (size == SwapFreeBlock) {
+                        // Free in its kernel: whatever is there will do
+                    } else if (size == 0) {
                         std::memset(ram, 0, SwapBlockSize);
                     } else {
                         if (size > SwapBlockSize) {
@@ -3215,7 +3229,7 @@ namespace ams::hvisor::platform {
         Finalize(FinalState::PoweredOff);
     }
 
-    SdCard::SwapResult SdCard::SwapRam(u32 saveRole, std::optional<u32> restoreRole)
+    SdCard::SwapResult SdCard::SwapRam(u32 saveRole, std::optional<u32> restoreRole, const HotSwap::FreeMemoryReport *freeMemory)
     {
         ENSURE(!g_session.active && saveRole < 2 && (!restoreRole.has_value() || *restoreRole < 2));
         if (!HotSwap::IsAlternateImageAvailable()) {
@@ -3325,18 +3339,50 @@ namespace ams::hvisor::platform {
             status_screen::Line(2, text);
         }
 
+        // What its kernel says is free, by our blocks, into the stash first (its bitmap is in the RAM about to go)
+        const u64 *freeMap = nullptr;
+        if (freeMemory != nullptr) {
+            const auto &report = *freeMemory;
+            const size_t blocks = (ramEnd - GuestRamStart) / SwapBlockSize;
+            const uintptr_t bitmapEnd = report.bitmapAddress + util::AlignUp(report.numBlocks, BITSIZEOF(u64)) / BITSIZEOF(u8);
+            if (report.blockSize == SwapBlockSize && report.base % SwapBlockSize == 0 && report.base <= GuestRamStart &&
+                report.bitmapAddress % sizeof(u64) == 0 && report.bitmapAddress >= GuestRamStart && bitmapEnd <= ramEnd &&
+                bitmapEnd > report.bitmapAddress) {
+                const u64 *const kernelBits = CpuView<const u64>(report.bitmapAddress);
+                u64 *const map = CpuView<u64>(StashAddress() + StashFreeMapOffset);
+                std::memset(map, 0, StashFreeMapBytes);
+                const size_t first = (GuestRamStart - report.base) / SwapBlockSize;
+                size_t free = 0;
+                for (size_t b = 0; b < blocks && first + b < report.numBlocks; b++) {
+                    const size_t k = first + b;
+                    if (((kernelBits[k / BITSIZEOF(u64)] >> (k % BITSIZEOF(u64))) & 1) != 0) {
+                        map[b / BITSIZEOF(u64)] |= u64(1) << (b % BITSIZEOF(u64));
+                        free++;
+                    }
+                }
+                freeMap = map;
+                DEBUG("EL2: RAM swap: instance %u's kernel says %lu MB are free\n", saveRole, (free * SwapBlockSize) >> 20);
+            } else {
+                DEBUG(
+                    "EL2: RAM swap: free memory report ignored (bitmap 0x%lx, base 0x%lx, blocks of 0x%lx, %lu of them)\n",
+                    report.bitmapAddress, report.base, report.blockSize, report.numBlocks
+                );
+            }
+        }
+
         // One pass that swaps them; for an instance swapping with itself, one that saves it, then one that brings it back
         const size_t ramMegabytes = (ramEnd - GuestRamStart) >> 20;
         const auto pass = [&](std::optional<u32> out, std::optional<u32> in) -> Result {
             ConveyorStats stats;
             const u64 t = GetMicroSeconds();
-            const Result result = RunConveyor(out, in, ramEnd, stats);
+            const Result result = RunConveyor(out, in, ramEnd, out.has_value() ? freeMap : nullptr, stats);
             const u64 us = GetMicroSeconds() - t;
             DEBUG(
-                "EL2: RAM swap: %lu MB of RAM in %lu ms; instance %d out: %lu MB (%lu to the card), instance %d in: %lu MB "
-                "(%lu from the card): 0x%x\n", ramMegabytes, us / 1000, out.has_value() ? static_cast<int>(*out) : -1,
-                (stats.savedRing + stats.savedCard) >> 20, stats.savedCard >> 20, in.has_value() ? static_cast<int>(*in) : -1,
-                (stats.restoredRing + stats.restoredCard) >> 20, stats.restoredCard >> 20, result.GetValue()
+                "EL2: RAM swap: %lu MB of RAM in %lu ms; instance %d out: %lu MB (%lu to the card, %lu MB free left out), "
+                "instance %d in: %lu MB (%lu from the card): 0x%x\n", ramMegabytes, us / 1000, out.has_value() ? static_cast<int>(*out) : -1,
+                (stats.savedRing + stats.savedCard) >> 20, stats.savedCard >> 20, (stats.freeBlocks * SwapBlockSize) >> 20,
+                in.has_value() ? static_cast<int>(*in) : -1, (stats.restoredRing + stats.restoredCard) >> 20, stats.restoredCard >> 20,
+                result.GetValue()
             );
             return result;
         };

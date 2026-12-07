@@ -186,9 +186,9 @@ namespace ams::hvisor::traps {
             GuestPause::HandleCall(frame, caller, funcId);
             frame->SkipInstruction(4);
             return;
-        } else if (caller.IsPrimary() && HotSwap::IsFsFunction(funcId)) {
-            // From the code we put into FS, about the SD card (see hvisor_hot_swap.hpp)
-            HotSwap::HandleFsCall(frame, funcId);
+        } else if (caller.IsPrimary() && HotSwap::IsHotSwapFunction(funcId)) {
+            // From the code we put into FS and the kernel (see hvisor_hot_swap.hpp)
+            HotSwap::HandleCall(frame, funcId);
             frame->SkipInstruction(4);
             return;
         } else if (caller.IsPrimary() && HotSwap::HandleSecureMonitorCall(frame, smcId, funcId)) {

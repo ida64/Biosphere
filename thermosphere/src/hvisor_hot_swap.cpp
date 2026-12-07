@@ -223,7 +223,9 @@ namespace ams::hvisor {
 
         // Set by FS on its way to sleep, cleared when it wakes up
         constinit std::optional<u64> g_fsSleepResult = {};
-        // Development aid: a watchdog fed by FS's sleep hook messages while a switch is armed (see HandleFsCall); FS
+        // The kernel's on its way to sleep (see FreeMemory), cleared on wake
+        constinit std::optional<HotSwap::FreeMemoryReport> g_freeMemoryReport = {};
+        // Development aid: a watchdog fed by FS's sleep hook messages while a switch is armed (see HandleCall); FS
         // silent for FsSleepHangSeconds: our log to the SD card first (see SampleAlternateBoot)
         constexpr u32 FsSleepWatchdogSeconds = 30;
         constexpr u64 FsSleepHangSeconds = 12;
@@ -455,7 +457,8 @@ namespace ams::hvisor {
             "EL2: hot swap: instance %u goes to sleep (resumes at 0x%lx, x0 0x%lx), instance %u %s (self mode %u)\n", running,
             state.resumeEntrypoint, state.resumeArgument, next, resume ? "comes back" : "starts from scratch", selfMode
         );
-        switch (platform::SdCard::SwapRam(running, resume ? std::optional<u32>{next} : std::nullopt)) {
+        const HotSwap::FreeMemoryReport *const freeMemory = g_freeMemoryReport.has_value() ? &*g_freeMemoryReport : nullptr;
+        switch (platform::SdCard::SwapRam(running, resume ? std::optional<u32>{next} : std::nullopt, freeMemory)) {
             case platform::SdCard::SwapResult_Done:
                 state.ramSaved = !self;
                 g_skipReplays = selfMode == SelfSwap_ResumeNoReplay;
@@ -488,6 +491,8 @@ namespace ams::hvisor {
     std::optional<std::pair<uintptr_t, u64>> HotSwap::OnWake()
     {
         const WakeAction action = std::exchange(g_wakeAction, WakeAction::None);
+        // The kernel reports what's free for each sleep anew: a later sleep it says nothing about mustn't use this one's
+        g_freeMemoryReport.reset();
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
         platform::LogWakeState(action == WakeAction::None ? "woke" : "woke, swapping", true);
         platform::RestoreWakeSources();
@@ -527,7 +532,7 @@ namespace ams::hvisor {
                 g_interruptCount[core] = 0;
                 g_lastInterruptTicks[core] = 0;
             }
-            // Its log to the SD card: once its FS has the card again (see HandleFsCall), or if it isn't up after 60s
+            // Its log to the SD card: once its FS has the card again (see HandleCall), or if it isn't up after 60s
             // (see SampleAlternateBoot); the card can't be brought up from here (its pins and I2C5 are as the wake
             // left them)
 #if defined(PLATFORM_TEGRA_T210_NINTENDO)
@@ -981,7 +986,7 @@ namespace ams::hvisor {
         return false;
     }
 
-    void HotSwap::HandleFsCall(ExceptionStackFrame *frame, u32 functionId)
+    void HotSwap::HandleCall(ExceptionStackFrame *frame, u32 functionId)
     {
         // Note: these go through the function and not the DEBUG macro on purpose, as the guests' consoles do
         switch (functionId) {
@@ -1023,6 +1028,14 @@ namespace ams::hvisor {
 #endif
                 break;
             }
+            case FreeMemoryFunctionId:
+                g_freeMemoryReport = FreeMemoryReport{
+                    .bitmapAddress = frame->ReadRegister(1),
+                    .base = frame->ReadRegister(2),
+                    .blockSize = frame->ReadRegister(3),
+                    .numBlocks = frame->ReadRegister(4),
+                };
+                break;
             default:
                 break;
         }

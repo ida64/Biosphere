@@ -123,6 +123,22 @@ namespace ams::kern {
             constexpr size_t GetNumBits() const { return m_num_bits; }
             constexpr s32 GetHighestDepthIndex() const { return static_cast<s32>(m_used_depths) - 1; }
 
+            /* NOTE: Atmosphere extension, for thermosphere's hot swap: each set bit's offset, in order. */
+            template<typename F>
+            void ForEachSetBit(F f) const {
+                if (m_used_depths == 0) {
+                    return;
+                }
+
+                const u64 * const storage_start = m_bit_storages[m_used_depths - 1];
+                const u64 * const storage_end   = m_end_storages[m_used_depths - 1];
+                for (const u64 *storage = storage_start; storage < storage_end; ++storage) {
+                    for (u64 bits = *storage; bits != 0; bits &= bits - 1) {
+                        f(static_cast<size_t>(storage - storage_start) * BITSIZEOF(u64) + static_cast<size_t>(__builtin_ctzll(bits)));
+                    }
+                }
+            }
+
             u64 *Initialize(u64 *storage, size_t size) {
                 /* Initially, everything is un-set. */
                 m_num_bits = 0;

@@ -91,6 +91,9 @@ namespace ams::kern {
 
                     size_t GetFreeSize() const { return m_heap.GetFreeSize(); }
 
+                    template<typename F>
+                    void ForEachFreeBlock(F f) const { m_heap.ForEachFreeBlock(f); }
+
                     void DumpFreeList() const { return m_heap.DumpFreeList(); }
 
                     constexpr size_t GetPageOffset(KPhysicalAddress address)      const { return m_heap.GetPageOffset(address); }
@@ -290,6 +293,15 @@ namespace ams::kern {
                     total += manager->GetFreeSize();
                 }
                 return total;
+            }
+
+            /* NOTE: Atmosphere extension, for thermosphere's hot swap: every pool's free blocks, as (address, size). */
+            /* Without the pool locks: only for the system's way to sleep, when nothing else runs. */
+            template<typename F>
+            void ForEachFreeBlock(F f) const {
+                for (size_t i = 0; i < m_num_managers; ++i) {
+                    m_managers[i].ForEachFreeBlock(f);
+                }
             }
 
             void DumpFreeList(Pool pool) {

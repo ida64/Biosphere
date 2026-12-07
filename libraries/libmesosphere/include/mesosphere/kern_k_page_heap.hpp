@@ -68,6 +68,12 @@ namespace ams::kern {
                     constexpr size_t GetNumFreeBlocks() const { return m_bitmap.GetNumBits(); }
                     constexpr size_t GetNumFreePages() const { return this->GetNumFreeBlocks() * this->GetNumPages(); }
 
+                    /* NOTE: Atmosphere extension, for thermosphere's hot swap: each free block, as (address, size). */
+                    template<typename F>
+                    void ForEachFreeBlock(F f) const {
+                        m_bitmap.ForEachSetBit([&](size_t offset) { f(m_heap_address + (offset << this->GetShift()), this->GetSize()); });
+                    }
+
                     u64 *Initialize(KPhysicalAddress addr, size_t size, size_t bs, size_t nbs, u64 *bit_storage) {
                         /* Set shifts. */
                         m_block_shift = bs;
@@ -148,6 +154,15 @@ namespace ams::kern {
             }
 
             size_t GetFreeSize() const { return this->GetNumFreePages() * PageSize; }
+
+            /* NOTE: Atmosphere extension, for thermosphere's hot swap: each free block, as (address, size); none overlap. */
+            template<typename F>
+            void ForEachFreeBlock(F f) const {
+                for (size_t i = 0; i < m_num_blocks; ++i) {
+                    m_blocks[i].ForEachFreeBlock(f);
+                }
+            }
+
             void DumpFreeList() const;
 
             void SetInitialUsedSize(size_t reserved_size) {
