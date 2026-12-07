@@ -50,7 +50,8 @@ namespace ams::nxboot {
         u32 flags;
         u32 meso_size;
         u32 num_kips;
-        u32 reserved1[3];
+        u32 thermosphere_size;
+        u32 reserved1[2];
         u32 legacy_magic;
         u32 total_size;
         u32 reserved2; /* Previously crt0 offset. */
@@ -79,7 +80,8 @@ namespace ams::nxboot {
         u8 splash_screen_fb[FrameBufferSize]; /* 0x400000-0x7C0000 */
         u8 fusee[0x20000];                    /* 0x7C0000-0x7E0000 */
         u8 reboot_stub[0x1000];               /* 0x7E0000-0x7E1000 */
-        u8 reserved[0x1F000];                 /* 0x7E1000-0x800000 */
+        u8 thermosphere[0x1E000];             /* 0x7E1000-0x7FF000 */
+        u8 reserved[0x1000];                  /* 0x7FF000-0x800000 */
     };
     static_assert(sizeof(ExternalPackage) == ExternalPackageSize);
 

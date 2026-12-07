@@ -80,9 +80,24 @@ namespace ams::boot {
             exosphere::ForceRebootToFatalError();
         }
 
+        /* Hot swap development aid: a hypervisor watching this boot gets to save what it knows first (a power-off */
+        /* takes its memory with it). A configuration item no secure monitor has: 0x6 << 28, reboot or not (bit 24), */
+        /* the caller's file (a sum of its name's characters, bits 16-23) and line (bits 0-15). Without one, a mere */
+        /* failed call. */
+        void NotifyHypervisorOfPowerOff(bool reboot, unsigned line, const char *file) {
+            u32 file_sum = 0;
+            for (const char *c = file; *c != '\0'; ++c) {
+                file_sum += static_cast<u8>(*c);
+            }
+            const u32 item = (0x6u << 28) | ((reboot ? 1u : 0u) << 24) | ((file_sum & 0xFF) << 16) | (line & 0xFFFF);
+            u64 value;
+            R_DISCARD(spl::GetConfig(std::addressof(value), static_cast<spl::ConfigItem>(item)));
+        }
+
     }
 
-    void RebootSystem() {
+    void RebootSystem(unsigned line, const char *file) {
+        NotifyHypervisorOfPowerOff(true, line, file);
         if (spl::GetSocType() == spl::SocType_Erista) {
             DoRebootToPayload();
         } else {
@@ -91,7 +106,8 @@ namespace ams::boot {
         }
     }
 
-    void ShutdownSystem() {
+    void ShutdownSystem(unsigned line, const char *file) {
+        NotifyHypervisorOfPowerOff(false, line, file);
         PmicDriver().ShutdownSystem();
     }
 

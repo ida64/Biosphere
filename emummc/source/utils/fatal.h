@@ -36,6 +36,7 @@ enum FatalReason
     Fatal_FatfsFileOpen,
     Fatal_FatfsMemExhaustion,
     Fatal_InvalidEnum,
+    Fatal_HotSwapCardChanged,
     Fatal_Max
 };
 

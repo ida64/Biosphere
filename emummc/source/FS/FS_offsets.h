@@ -18,6 +18,7 @@
 #ifndef __FS_OFFSETS_H__
 #define __FS_OFFSETS_H__
 
+#include <stddef.h>
 #include <stdint.h>
 #include "FS_versions.h"
 
@@ -55,5 +56,53 @@ typedef struct {
 } fs_offsets_t;
 
 const fs_offsets_t *get_fs_offsets(enum FS_VER version);
+
+// What the hot swap hooks (hotswap/hotswap.c) patch and use in FS. Addresses are image-relative.
+typedef struct {
+    // PSC handler: BL to the device sleep (after FS synced the SD FAT volumes) and to the device awaken
+    uintptr_t sleep_call;
+    uintptr_t sleep_target;
+    uintptr_t wake_call;
+    uintptr_t wake_target;
+    // nnSdk primitives
+    uintptr_t sdk_mutex_lock;
+    uintptr_t sdk_mutex_unlock;
+    uintptr_t rw_lock_write_acquire;
+    uintptr_t rw_lock_write_release;
+    uintptr_t semaphore_acquire;
+    uintptr_t semaphore_release;
+    uintptr_t weak_ptr_lock;
+    uintptr_t weak_ptr_release_weak;
+    uintptr_t thread_context;
+    // FS: core object (+0x10 SD creator, +0x20 mounted SD FAT list), DetachSdCard, FatFileSystem cache discard
+    uintptr_t fs_core;
+    uintptr_t sd_detach;
+    uintptr_t fat_discard_caches;
+    // PrFILE2 (FAT library)
+    uintptr_t pf_semaphore;
+    uintptr_t pf_context_enter;
+    uintptr_t pf_context_leave;
+    uintptr_t pf_volume_lock;
+    uintptr_t pf_volume_unlock;
+    uintptr_t pf_volumes;
+    uint32_t pf_volume_size;
+    uint32_t pf_vol_flags;
+    uint32_t pf_vol_lock;
+    uint32_t pf_vol_fat_ring;
+    uint32_t pf_vol_data_ring;
+    uint32_t pf_vol_sfd_count;
+    uint32_t pf_vol_sfd_array;
+    uint32_t pf_sfd_size;
+    // SD card manager (port 1) and the sdmmc SD port
+    uintptr_t sd_port_lock;
+    uintptr_t sd_manager_initialized;
+    uintptr_t sd_manager;
+    uintptr_t sdmmc_sd_activate;
+    uintptr_t sdmmc_sd_deactivate;
+    uintptr_t sdmmc_sd_get_cid;
+} fs_hotswap_offsets_t;
+
+// NULL when hot swap doesn't support this FS version
+const fs_hotswap_offsets_t *get_fs_hotswap_offsets(enum FS_VER version);
 
 #endif // __FS_OFFSETS_H__

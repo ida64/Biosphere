@@ -15,8 +15,10 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <stdio.h>
 #include <string.h>
 #include "mmc.h"
+#include "../nx/smc.h"
 #include "sdmmc.h"
 #include "../nx/cache.h"
 #include "../power/max7762x.h"
@@ -793,6 +795,10 @@ DPRINTF("norintsts %08X, errintsts %08X\n", norintsts, errintsts);
 	// Check for error interrupt.
 	if (norintsts & SDHCI_INT_ERROR)
 	{
+		// Hot swap development: to the hypervisor's log
+		char text[48] = {0};
+		snprintf(text, sizeof(text), "SD: error int %04X err %04X", norintsts, errintsts);
+		smcHotSwapLog(text);
 		sdmmc->regs->errintsts = errintsts;
 		return SDMMC_MASKINT_ERROR;
 	}

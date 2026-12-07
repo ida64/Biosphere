@@ -35,6 +35,9 @@ namespace ams::secmon {
     void SetEntryContext(int core, uintptr_t address, uintptr_t arg);
     void GetEntryContext(EntryContext *out);
 
+    /* Returns the value SPSR_EL3 should have when entering the lower exception level. */
+    u64 PrepareLowerExceptionLevel();
+
     void SaveDebugRegisters();
     void RestoreDebugRegisters();
 

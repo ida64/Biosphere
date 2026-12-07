@@ -84,6 +84,10 @@ _ZN3ams6secmon25JumpToLowerExceptionLevelEv:
     /* Set the exception return address. */
     msr elr_el3, x0
 
+    /* Determine the state the lower exception level is to be entered in. */
+    bl _ZN3ams6secmon26PrepareLowerExceptionLevelEv
+    mov x20, x0
+
     /* Get the core exception stack. */
     bl _ZN3ams6secmon28GetCoreExceptionStackVirtualEv
     mov sp, x0
@@ -92,8 +96,7 @@ _ZN3ams6secmon25JumpToLowerExceptionLevelEv:
     bl _ZN3ams6secmon26ReleaseCommonWarmbootStackEv
 
     /* Configure SPSR_EL3. */
-    mov x0, #0x3C5
-    msr spsr_el3, x0
+    msr spsr_el3, x20
 
     /* Set x0 to the entry argument. */
     mov x0, x19

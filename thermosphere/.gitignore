@@ -1,1 +1,9 @@
 out
+build
+*.elf
+*.bin
+*.lst
+*.map
+tests/guest/*.o
+*.nro
+*.nacp

@@ -152,6 +152,10 @@ namespace ams::kern::board::nintendo::nx::smc {
             MESOSPHERE_INIT_ABORT_UNLESS(TryGetConfigImpl(out, num_qwords, config_item));
         }
 
+        bool TryGetConfig(u64 *out, size_t num_qwords, ConfigItem config_item) {
+            return TryGetConfigImpl(out, num_qwords, config_item);
+        }
+
         void GenerateRandomBytes(void *dst, size_t size) {
             /* Check that the size is valid. */
             MESOSPHERE_INIT_ABORT_UNLESS(0 < size && size <= GenerateRandomBytesSizeMax);

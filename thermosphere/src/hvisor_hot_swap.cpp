@@ -1,0 +1,769 @@
+/*
+ * Copyright (c) Atmosphère-NX
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <mutex>
+
+#include "hvisor_hot_swap.hpp"
+#include "hvisor_boot_info.hpp"
+#include "hvisor_core_context.hpp"
+#include "hvisor_guest.hpp"
+#include "hvisor_virtual_gic.hpp"
+#include "hvisor_memory_map.hpp"
+#include "cpu/hvisor_cpu_caches.hpp"
+#include "cpu/hvisor_cpu_instructions.hpp"
+#include "cpu/hvisor_cpu_sysreg_general.hpp"
+#include "platform/hvisor_platform.hpp"
+#include "traps/hvisor_traps_smc.hpp"
+#include "hvisor_synchronization.hpp"
+#include "hvisor_guest_memory.hpp"
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+#include "platform/tegra/hvisor_sd_command_proxy.hpp"
+#if THERMOSPHERE_SD_SELFTEST
+#include "hvisor_guest_pause.hpp"
+#include "platform/tegra/hvisor_sd_card.hpp"
+#endif
+#endif
+
+namespace ams::hvisor {
+
+    namespace {
+
+        constexpr size_t PageSize = 0x1000;
+
+        // How the guests map their RAM, and how we map it to copy it
+        constexpr u64 NormalWriteBack = 0xFF;
+        constexpr u64 InnerShareable = 3;
+
+        // Kept across deep sleep (.bss is only cleared on coldboot)
+        bool g_alternateImageAvailable;
+        HotSwapImageHeader g_alternateImageHeader;
+        bool g_alternateInstanceRunning;
+        bool g_alternateBootArmed;
+        u32 g_alternateSmcsLogged;
+        u32 g_alternateRandomSmcs;
+        u64 g_lastAlternateSmc;             // immediate << 32 | function id
+        u64 g_lastAlternateSmcArgument;     // its x1
+        bool g_alternateBootWatchdog;
+        // The other instance's: its log is saved again and again (see SampleAlternateBoot), the latest calls matter
+        constexpr u32 MaxAlternateSmcsLogged = 5000;
+        constexpr u32 MaxColdbootSmcsLogged = 150;
+        u64 g_coldbootTraceStartTicks;
+        u32 g_coldbootSmcsLogged;
+        u32 g_coldbootCountedSmcs;
+        constexpr u32 AlternateBootWatchdogSeconds = 30;
+        constexpr u64 AlternateBootMaxSeconds = 90;
+        // Late enough to see it come up slowly (its secure monitor calls keep the watchdog off meanwhile)
+        constexpr u64 AlternateBootLogSaveSeconds = 60;
+        u64 g_alternateBootStartTicks;
+        std::atomic<bool> g_alternateLogSaved;
+
+        u64 GetTicks()
+        {
+            cpu::isb();
+            return THERMOSPHERE_GET_SYSREG(cntpct_el0);
+        }
+
+        u64 AlternateBootMaxTicks()
+        {
+            return AlternateBootMaxSeconds * THERMOSPHERE_GET_SYSREG(cntfrq_el0);
+        }
+
+        [[maybe_unused]] u64 AlternateBootLogSaveTicks()
+        {
+            return AlternateBootLogSaveSeconds * THERMOSPHERE_GET_SYSREG(cntfrq_el0);
+        }
+
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        // Once: our log to the SD card (Horizon stopped meanwhile), before anything resets the console and DRAM with
+        // it. Its SD card is gone afterwards: no more restarts of the watchdog either, which resets the console soon.
+        void SaveAlternateBootLog(const char *why, u32 excludedCores = 0)
+        {
+            if (g_alternateLogSaved.exchange(true)) {
+                return;
+            }
+            DEBUG("EL2: hot swap: the other instance %s, saving the log to the SD card\n", why);
+            // A core that doesn't leave it in time: saved all the same (it's on its way out anyway)
+            if (!GuestPause::StopPrimaryForHypervisor(excludedCores)) {
+                DEBUG("EL2: hot swap: not every core stopped, saving anyway\n");
+            }
+            platform::SdCard::SaveLogFromScratch();
+            GuestPause::ReleasePrimaryFromHypervisor();
+            g_alternateBootWatchdog = false;
+        }
+#endif
+
+        // The secure monitor call each core is in (see NoteSmcForwarded), start 0: none
+        struct SmcInFlight {
+            u64 start;
+            u32 smcId;
+            u32 functionId;
+            u64 x1, x2, x3;
+        };
+        SmcInFlight g_smcInFlight[MAX_CORE];
+        constexpr u64 StuckSmcMs = 2000;
+
+        // Where each core of the other instance is, every SampleSeconds while its boot is watched (see SampleAlternateBoot)
+        constexpr u64 SampleSeconds = 10;
+        u64 g_lastSample[MAX_CORE];
+        u64 g_interruptCount[MAX_CORE];
+        u32 g_interruptsSeen[256 / 32];
+        u64 g_lastUserPc[MAX_CORE];         // the last interrupted user mode (EL0) code, and its page tables
+        u64 g_lastUserTtbr0[MAX_CORE];
+        u64 g_lastGicSample;
+        // Each core's last interrupt (ticks) and where it was: a core that stops taking them for a while (stalled on a
+        // bus access, say) is logged when it takes one again (see InterruptGapMs)
+        u64 g_lastInterruptTicks[MAX_CORE];
+        u64 g_lastInterruptPc[MAX_CORE];
+
+        // See NoteDeviceWrite: the I2C controllers' packets, one line each (one already among the last few logged on
+        // that controller, as polls are: only counted), and the other writes
+        constexpr u32 MaxDeviceWritesLogged = 20000;
+        u32 g_deviceWritesLogged;
+        constexpr size_t I2cPacketHistory = 4;
+        struct I2cPacket {
+            u32 words[8];
+            u32 count;
+            char recent[I2cPacketHistory][96];  // the last ones logged
+            size_t next;
+            u32 repeats;                        // of those since
+        };
+        I2cPacket g_i2cPackets[6];
+        Spinlock g_deviceLogLock;
+
+        // A core taking no interrupt for this long while the other instance boots: logged when it takes one again
+        constexpr u64 InterruptGapMs = 300;
+
+        // The booted instance's coldboot, until its first sleep: our log to the SD card every ColdbootLiveSaveMs of its
+        // first ColdbootLiveSaveEndMs (since power-on), in an area of its own (a boot that hangs shows how far it got)
+        bool g_wokenUp;
+        [[maybe_unused]] u64 g_lastColdbootSave;
+        [[maybe_unused]] constexpr u64 ColdbootLiveSaveMs = 5000, ColdbootLiveSaveEndMs = 120'000;
+
+        // Set by FS on its way to sleep, cleared when it wakes up
+        constinit std::optional<u64> g_fsSleepResult = {};
+
+        // exosphere's secmon::EmummcConfiguration, in HotSwapImageHeader::emummcConfiguration
+        struct EmummcConfiguration {
+            u32 magic;
+            u32 type;               // 0: none
+            u32 id;
+            u32 fsVersion;
+            union {
+                u64 startSector;    // type 1, partition
+                char path[0x80];    // type 2, file
+            };
+            char nintendoPath[0x80];
+        };
+        static_assert(sizeof(EmummcConfiguration) == HotSwapImageHeader::EmummcConfigurationSize);
+
+        // Secure monitor calls whose answers differ between instances
+        constexpr u32 GetConfigUserFunctionId   = 0xC3000002; // smc #0
+        constexpr u32 GetConfigKernelFunctionId = 0xC3000004; // smc #1
+        // x2 = physical address (the kernel translated it, which bits 8-15 say; the trap handler clears them)
+        constexpr u32 GetEmummcConfigFunctionId = 0xF0000404 & ~0xFF00;
+        constexpr u64 ExosphereAllowCalWritesConfigItem = 65006;
+        constexpr u64 ExosphereEmummcTypeConfigItem = 65007;
+        constexpr u64 SmcResultNotSupported = 1;
+        // Configuration items the secure monitor only takes once per coldboot: the booted instance has set them
+        constexpr u32 SetConfigUserFunctionId = 0xC3000401 & ~0xFF00; // smc #0
+        constexpr u64 ExosphereApiVersionConfigItem = 65000;
+        // The kernel carveouts' (memory devices can't reach) index, address and size, smc #1
+        constexpr u32 SetKernelCarveoutRegionFunctionId = 0xC3000007;
+        constexpr u64 SmcResultInvalidArgument = 2;
+        constexpr u64 EmummcMmcNand = 0;
+
+        // As exosphere's SmcGetEmummcConfig: the base configuration and, for a partition, its start sector in
+        // registers; for a file, its path at x2; the Nintendo directory's path at x2 + 0x80.
+        u64 GetEmummcConfig(ExceptionStackFrame *frame, const EmummcConfiguration &cfg)
+        {
+            const u64 mmc = frame->ReadRegister(1);
+            const uintptr_t address = frame->ReadRegister(2);
+            constexpr size_t pathSize = sizeof(cfg.nintendoPath);
+            if (mmc != EmummcMmcNand) {
+                return SmcResultNotSupported;
+            }
+            if ((address % PageSize) + 2 * pathSize > PageSize || !platform::IsPrimaryGuestRam(address, 2 * pathSize)) {
+                return SmcResultInvalidArgument;
+            }
+
+            // x1 to x7: the base configuration, then the start sector for a partition
+            u64 inlineOutput[7] = {};
+            std::memcpy(inlineOutput, &cfg, 0x10);
+            if (cfg.type == 1) {
+                inlineOutput[2] = cfg.startSector;
+            }
+            for (u32 i = 0; i < 7; i++) {
+                frame->WriteRegister(1 + i, inlineOutput[i]);
+            }
+
+            auto *page = reinterpret_cast<u8 *>(MemoryMap::MapGuestPage(address & ~(PageSize - 1), NormalWriteBack, InnerShareable, 0));
+            u8 *out = page + (address % PageSize);
+            if (cfg.type == 2) {
+                std::memcpy(out, cfg.path, pathSize);
+            }
+            std::memcpy(out + pathSize, cfg.nintendoPath, pathSize);
+            cpu::CleanInvalidateDataCacheRange(out, 2 * pathSize);
+            MemoryMap::UnmapGuestPage(0);
+            return 0;
+        }
+
+        uintptr_t GetAlternateAreaAddress()
+        {
+            return bootInfo.reservedMemoryAddress + bootInfo.requiredMemorySize +
+                (bootInfo.numGuests - 1) * bootInfo.secondaryGuestMemorySize;
+        }
+
+        // CRC-32 (IEEE 802.3), as the loader computes it
+        u32 UpdateCrc32(u32 crc, const u8 *data, size_t size)
+        {
+            static constinit u32 table[0x100] = {};
+            if (table[1] == 0) {
+                for (u32 i = 0; i < 0x100; i++) {
+                    u32 c = i;
+                    for (int bit = 0; bit < 8; bit++) {
+                        c = (c & 1) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                    }
+                    table[i] = c;
+                }
+            }
+
+            for (size_t i = 0; i < size; i++) {
+                crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+            }
+            return crc;
+        }
+
+        // Copies a page between two physical addresses, through this core's two guest page slots. Returns
+        // the CRC updated with what was copied (only the first size bytes count).
+        u32 CopyPage(uintptr_t dst, uintptr_t src, size_t size, u32 crc)
+        {
+            const auto *from = reinterpret_cast<const u8 *>(MemoryMap::MapGuestPage(src, NormalWriteBack, InnerShareable, 0));
+            auto *to = reinterpret_cast<u8 *>(MemoryMap::MapGuestPage(dst, NormalWriteBack, InnerShareable, 1));
+            std::memcpy(to, from, PageSize);
+            crc = UpdateCrc32(crc, to, size);
+            cpu::CleanInvalidateDataCacheRange(to, PageSize);
+            MemoryMap::UnmapGuestPage(1);
+            MemoryMap::UnmapGuestPage(0);
+            return crc;
+        }
+
+    }
+
+    void HotSwap::LoadAlternateImage()
+    {
+        g_alternateImageAvailable = false;
+        if (bootInfo.alternateAreaSize == 0) {
+            return;
+        }
+
+        const uintptr_t src = bootInfo.alternateImageAddress;
+        const uintptr_t dst = GetAlternateAreaAddress();
+        if (src == 0 || (src & (PageSize - 1)) != 0) {
+            DEBUG("EL2: hot swap: room set aside, but no image of the other instance (0x%lx)\n", src);
+            return;
+        }
+
+        // The header first, to know how much there is
+        CopyPage(dst, src, 0, 0);
+        const auto *header = reinterpret_cast<const HotSwapImageHeader *>(MemoryMap::MapGuestPage(dst, NormalWriteBack, InnerShareable, 0));
+        g_alternateImageHeader = *header;
+        MemoryMap::UnmapGuestPage(0);
+
+        const auto &h = g_alternateImageHeader;
+        const size_t total = HotSwapImageHeader::HeaderSize + h.payloadSize;
+        if (h.magic != HotSwapImageHeader::Magic || h.payloadSize == 0 || total > bootInfo.alternateAreaSize) {
+            DEBUG("EL2: hot swap: bad image of the other instance (magic 0x%08x, payload 0x%x bytes)\n", h.magic, h.payloadSize);
+            return;
+        }
+
+        // Then the payload, checking it
+        u32 crc = 0xFFFFFFFFu;
+        for (size_t offset = HotSwapImageHeader::HeaderSize; offset < total; offset += PageSize) {
+            crc = CopyPage(dst + offset, src + offset, std::min(PageSize, total - offset), crc);
+        }
+        crc = ~crc;
+        if (crc != h.payloadCrc32) {
+            DEBUG("EL2: hot swap: the other instance's image is damaged (CRC 0x%08x, expected 0x%08x)\n", crc, h.payloadCrc32);
+            return;
+        }
+
+        g_alternateImageAvailable = true;
+        EmummcConfiguration cfg;
+        std::memcpy(&cfg, h.emummcConfiguration, sizeof(cfg));
+        DEBUG(
+            "EL2: hot swap: other instance (%s, firmware 0x%08x, FS version %u) ready, %u bytes of kernel payload\n",
+            h.isEmummc != 0 ? "emuMMC" : "sysMMC", h.targetFirmware, cfg.fsVersion, h.payloadSize
+        );
+    }
+
+    bool HotSwap::IsAlternateImageAvailable()
+    {
+        return g_alternateImageAvailable;
+    }
+
+    const HotSwapImageHeader &HotSwap::GetAlternateImageHeader()
+    {
+        return g_alternateImageHeader;
+    }
+
+    bool HotSwap::IsAlternateInstanceRunning()
+    {
+        return g_alternateInstanceRunning;
+    }
+
+    bool HotSwap::ArmAlternateBoot()
+    {
+        g_alternateBootArmed = g_alternateImageAvailable && !g_alternateInstanceRunning;
+        DEBUG("EL2: hot swap: the other instance %s at the next wake\n", g_alternateBootArmed ? "starts" : "can't start");
+        return g_alternateBootArmed;
+    }
+
+    std::optional<uintptr_t> HotSwap::StartArmedAlternateInstance()
+    {
+        g_wokenUp = true;
+        if (!g_alternateBootArmed) {
+            return {};
+        }
+        g_alternateBootArmed = false;
+        // First: a hang anywhere from here on resets the console (log kept). Something seems to stop the watchdog on
+        // the way (a try at its boot went black without a reset): every secure monitor call of its starts it again
+        // (see HandleSecureMonitorCall), until something tells us it came up (DisarmAlternateBootWatchdog)
+        g_alternateBootWatchdog = true;
+        g_alternateBootStartTicks = GetTicks();
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+        platform::SetWatchdog(AlternateBootWatchdogSeconds);
+#endif
+
+        // The kernel payload where the secure monitor puts it on coldboot, out to RAM (its first instructions run
+        // with the MMU and caches off), checked again on the way
+        const auto &h = g_alternateImageHeader;
+        const uintptr_t src = GetAlternateAreaAddress() + HotSwapImageHeader::HeaderSize;
+        u32 crc = 0xFFFFFFFFu;
+        for (size_t offset = 0; offset < h.payloadSize; offset += PageSize) {
+            crc = CopyPage(HotSwapImageHeader::KernelPayloadAddress + offset, src + offset, std::min<size_t>(PageSize, h.payloadSize - offset), crc);
+        }
+        crc = ~crc;
+        if (crc != h.payloadCrc32) {
+            PANIC("EL2: hot swap: the other instance's kernel payload is damaged (CRC 0x%08x, expected 0x%08x)\n", crc, h.payloadCrc32);
+        }
+
+        // The kernel carveouts as on coldboot: the secure monitor keeps the last instance's (its kernel sets its own)
+        constexpr std::array<std::array<u64, 3>, 2> ColdbootCarveouts = {{ { 0, 0x80060000, 0x1FFE0000 }, { 1, 0, 0 } }};
+        for (const auto &carveout : ColdbootCarveouts) {
+            ExceptionStackFrame frame{};
+            frame.x[0] = SetKernelCarveoutRegionFunctionId;
+            frame.x[1] = carveout[0];
+            frame.x[2] = carveout[1];
+            frame.x[3] = carveout[2];
+            traps::CallSmc1(&frame);
+            if (frame.x[0] != 0) {
+                PANIC("EL2: hot swap: the secure monitor refused kernel carveout %lu (%lu)\n", carveout[0], frame.x[0]);
+            }
+        }
+
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+        platform::SdCommandProxy::Reset();
+        // As after the boot chain: pins, then the boot reason, which its boot sysmodule takes from the PMIC (read over
+        // I2C5, whose pins are among them), then the device clocks it left on
+        platform::RestoreColdbootPinState();
+        platform::ClearPmicWakeInterrupts();
+        platform::RestoreColdbootClocks();
+#endif
+        g_fsSleepResult.reset();
+        g_alternateInstanceRunning = true;
+        DEBUG("EL2: hot swap: starting the other instance (%u bytes of kernel payload), the one that slept is gone\n", h.payloadSize);
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        // The PMC's and the PMIC's power settings the one that slept left for deep sleep, as on coldboot again
+        platform::RestoreColdbootPowerState();
+        // What it finds that the boot chain left otherwise
+        platform::LogDeviceRegistersDiff();
+        // So far, to the SD card: if anything resets the console from here on, the next boot shows it
+        platform::SdCard::SaveLogFromScratch();
+#endif
+        return HotSwapImageHeader::KernelPayloadAddress;
+    }
+
+    void HotSwap::DisarmAlternateBootWatchdog()
+    {
+        g_alternateBootWatchdog = false;
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+        platform::SetWatchdog(0);
+#endif
+        DEBUG("EL2: hot swap: the other instance is up, watchdog off\n");
+    }
+
+    void HotSwap::NoteSmcForwarded(const ExceptionStackFrame *frame, u32 smcId, u32 functionId)
+    {
+        // Not the power calls (PSCI), some of which only return on wake or never (CPU_SUSPEND, CPU_OFF)
+        if (!g_alternateInstanceRunning || (functionId & 0xBFFFFF00) == 0x84000000) {
+            return;
+        }
+        SmcInFlight &call = g_smcInFlight[currentCoreCtx->GetCoreId()];
+        call.smcId = smcId;
+        call.functionId = functionId;
+        call.x1 = frame->x[1];
+        call.x2 = frame->x[2];
+        call.x3 = frame->x[3];
+        __atomic_store_n(&call.start, GetTicks(), __ATOMIC_RELEASE);
+    }
+
+    void HotSwap::NoteSmcReturned()
+    {
+        __atomic_store_n(&g_smcInFlight[currentCoreCtx->GetCoreId()].start, 0, __ATOMIC_RELEASE);
+    }
+
+    void HotSwap::NoteDeviceWrite(uintptr_t address, size_t size, u32 value)
+    {
+        if (!g_alternateInstanceRunning) {
+            return;
+        }
+        // Its first two minutes: its boot, and what its services do right after it's up
+        const u64 elapsedMs = (GetTicks() - g_alternateBootStartTicks) * 1000 / THERMOSPHERE_GET_SYSREG(cntfrq_el0);
+        if (elapsedMs >= 120'000) {
+            return;
+        }
+        const u32 core = currentCoreCtx->GetCoreId();
+
+        // The I2C controllers (Tegra X1): I2C1-4 at 0x7000C000, 0xC400, 0xC500, 0xC700; I2C5, 6 at 0x7000D000, 0xD100
+        constexpr uintptr_t I2cBases[] = {0x7000C000, 0x7000C400, 0x7000C500, 0x7000C700, 0x7000D000, 0x7000D100};
+        constexpr uintptr_t TxFifo = 0x50;
+        std::optional<u32> i2c;
+        for (u32 i = 0; i < std::size(I2cBases); i++) {
+            if ((address & ~0xFFul) == I2cBases[i]) {
+                i2c = i;
+            }
+        }
+
+        std::scoped_lock lk{g_deviceLogLock};
+        if (i2c.has_value() && (address & 0xFF) != TxFifo) {
+            // Its FIFO, interrupt and configuration bookkeeping, around every packet: nothing to tell
+            return;
+        }
+        if (i2c.has_value()) {
+            /*
+                A packet: generic header (protocol...), payload size - 1, I2C header (bits 9:0 the slave address as on
+                the bus, bit 19 a read), then for a write the payload, 4 bytes a word
+            */
+            I2cPacket &packet = g_i2cPackets[*i2c];
+            if (packet.count < std::size(packet.words)) {
+                packet.words[packet.count] = value;
+            }
+            packet.count++;
+            if (packet.count < 3) {
+                return;
+            }
+            const u32 bytes = packet.words[1] + 1;
+            const bool read = (packet.words[2] & BIT(19)) != 0;
+            const u32 total = 3 + (read ? 0 : (bytes + 3) / 4);
+            if (packet.count < total) {
+                return;
+            }
+
+            char text[96];
+            int n = std::sprintf(text, "I2C%u slave 0x%02x %s", *i2c + 1, (packet.words[2] & 0x3FF) >> 1, read ? "read" : "write");
+            for (u32 b = 0; !read && b < bytes && b < 16 && 3 + b / 4 < std::size(packet.words); b++) {
+                n += std::sprintf(text + n, " %02x", (packet.words[3 + b / 4] >> (8 * (b % 4))) & 0xFF);
+            }
+            if (read) {
+                std::sprintf(text + n, " of %u bytes", bytes);
+            }
+            packet.count = 0;
+
+            for (const auto &recent : packet.recent) {
+                if (std::strcmp(text, recent) == 0) {
+                    packet.repeats++;
+                    return;
+                }
+            }
+            if (g_deviceWritesLogged++ < MaxDeviceWritesLogged) {
+                if (packet.repeats != 0) {
+                    DEBUG("EL2: hot swap: (the I2C%u packets before, %u repeats)\n", *i2c + 1, packet.repeats);
+                }
+                DEBUG("EL2: hot swap: other instance at %lu ms (core %u): %s\n", elapsedMs, core, text);
+            }
+            std::strcpy(packet.recent[packet.next], text);
+            packet.next = (packet.next + 1) % I2cPacketHistory;
+            packet.repeats = 0;
+            return;
+        }
+
+        if (g_deviceWritesLogged++ < MaxDeviceWritesLogged) {
+            DEBUG("EL2: hot swap: other instance at %lu ms (core %u): write 0x%lx = 0x%x (%lu)\n", elapsedMs, core, address, value, size);
+        }
+    }
+
+    void HotSwap::NoteDeviceWriteDone(uintptr_t address, u64 ticks)
+    {
+        const u64 us = ticks * 1'000'000 / THERMOSPHERE_GET_SYSREG(cntfrq_el0);
+        if (us >= 1000) {
+            DEBUG("EL2: core %u: device write to 0x%lx took %lu us\n", currentCoreCtx->GetCoreId(), address, us);
+        }
+    }
+
+    void HotSwap::SampleAlternateBoot(const ExceptionStackFrame *frame, u32 irqId)
+    {
+        if (!g_alternateInstanceRunning || !g_alternateBootWatchdog) {
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+            const u64 sinceStartMs = GetTicks() * 1000 / THERMOSPHERE_GET_SYSREG(cntfrq_el0);
+            const u64 slot = sinceStartMs / ColdbootLiveSaveMs;
+            if (!g_alternateInstanceRunning && !g_wokenUp && slot != 0 && sinceStartMs < ColdbootLiveSaveEndMs &&
+                __atomic_exchange_n(&g_lastColdbootSave, slot, __ATOMIC_RELAXED) != slot) {
+                DEBUG("EL2: coldboot live log save at %lu ms since power-on\n", sinceStartMs);
+                const u64 result = platform::SdCard::SaveLogLive(0, true);
+                if (result != 0) {
+                    DEBUG("EL2: coldboot live log save failed (%lu)\n", result);
+                }
+            }
+#endif
+            return;
+        }
+        const u64 frequency = THERMOSPHERE_GET_SYSREG(cntfrq_el0);
+        const u64 elapsed = GetTicks() - g_alternateBootStartTicks;
+        const u64 sample = elapsed / (SampleSeconds * frequency);
+        const u32 core = currentCoreCtx->GetCoreId();
+        g_interruptCount[core]++;
+        if (irqId < 256) {
+            __atomic_fetch_or(&g_interruptsSeen[irqId / 32], BIT(irqId % 32), __ATOMIC_RELAXED);
+        }
+        if ((frame->spsr_el2 & 0xF) == 0) {
+            g_lastUserPc[core] = frame->elr_el2;
+            g_lastUserTtbr0[core] = THERMOSPHERE_GET_SYSREG(ttbr0_el1);
+        }
+        const u64 now = GetTicks();
+        const u64 previous = __atomic_exchange_n(&g_lastInterruptTicks[core], now, __ATOMIC_RELAXED);
+        if (previous != 0 && (now - previous) * 1000 / frequency >= InterruptGapMs) {
+            DEBUG(
+                "EL2: hot swap: core %u took no interrupt from %lu to %lu ms (then at pc 0x%lx, now at 0x%lx, irq %u)\n",
+                core, (previous - g_alternateBootStartTicks) * 1000 / frequency, (now - g_alternateBootStartTicks) * 1000 / frequency,
+                g_lastInterruptPc[core], frame->elr_el2, irqId
+            );
+            // Where it went on: the instructions there (the one before it is likely what stalled, a device access) and
+            // its registers (that access's address among them)
+            u32 code[4] = {};
+            const size_t read = GuestReadMemory(frame->elr_el2 - 8, sizeof(code), code);
+            DEBUG(
+                "EL2: hot swap: core %u code at pc-8 (%lu bytes read): %08x %08x [%08x] %08x; far_el1 0x%lx\n",
+                core, read, code[0], code[1], code[2], code[3], THERMOSPHERE_GET_SYSREG(far_el1)
+            );
+            for (u32 r = 0; r < 31; r += 8) {
+                DEBUG(
+                    "EL2: hot swap: core %u x%u..: %lx %lx %lx %lx %lx %lx %lx %lx\n", core, r,
+                    frame->x[r], frame->x[r + 1], frame->x[r + 2], frame->x[r + 3], frame->x[r + 4], frame->x[r + 5],
+                    frame->x[r + 6], r + 7 < 31 ? frame->x[r + 7] : frame->sp_el0
+                );
+            }
+        }
+        g_lastInterruptPc[core] = frame->elr_el2;
+
+        // A core the secure monitor never came back to (it stopped on an error of its own): the call it was in, and our
+        // log to the SD card without that core
+        [[maybe_unused]] u32 stuckCores = 0;
+        for (u32 other = 0; other < MAX_CORE; other++) {
+            const u64 start = __atomic_load_n(&g_smcInFlight[other].start, __ATOMIC_ACQUIRE);
+            if (other != core && start != 0 && (GetTicks() - start) * 1000 / frequency >= StuckSmcMs) {
+                const SmcInFlight &call = g_smcInFlight[other];
+                DEBUG(
+                    "EL2: hot swap: core %u stuck in the secure monitor since %lu ms: smc #%u 0x%08x x1 0x%lx x2 0x%lx x3 0x%lx\n",
+                    other, (start - g_alternateBootStartTicks) * 1000 / frequency, call.smcId, call.functionId,
+                    call.x1, call.x2, call.x3
+                );
+                stuckCores |= BIT(other);
+            }
+        }
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        if (stuckCores != 0) {
+            SaveAlternateBootLog("lost a core to the secure monitor", stuckCores);
+            return;
+        }
+#endif
+        if (sample != 0 && sample != g_lastSample[core]) {
+            g_lastSample[core] = sample;
+            DEBUG(
+                "EL2: hot swap: other instance at %lu s, core %u: pc 0x%lx spsr 0x%lx ttbr0 0x%lx; "
+                "%lu interrupts so far, this one %u; %u smcs logged, %u counted, last 0x%lx x1 0x%lx\n",
+                sample * SampleSeconds, core, frame->elr_el2, frame->spsr_el2, THERMOSPHERE_GET_SYSREG(ttbr0_el1),
+                g_interruptCount[core], irqId, g_alternateSmcsLogged, g_alternateRandomSmcs, g_lastAlternateSmc,
+                g_lastAlternateSmcArgument
+            );
+            DEBUG(
+                "EL2: hot swap: core %u last interrupted user code: pc 0x%lx ttbr0 0x%lx\n",
+                core, g_lastUserPc[core], g_lastUserTtbr0[core]
+            );
+
+            // All its cores idle in the scheduler so far: its threads wait, likely for a device interrupt. Once per
+            // sample: the shared interrupts as it sees them (enabled, pending, active), as the physical distributor
+            // has them, and which ones we took at all since it started
+            if (__atomic_exchange_n(&g_lastGicSample, sample, __ATOMIC_RELAXED) != sample) {
+                VirtualGic &vgic = currentCoreCtx->GetCurrentVCpu()->GetGuest().GetVirtualGic();
+                volatile auto *const gicd = reinterpret_cast<volatile GicV2Distributor *>(MemoryMap::gicdVa);
+                for (u32 i = 1; i < 8; i++) {
+                    DEBUG(
+                        "EL2: hot swap: irqs %3u-%3u: guest enabled 0x%08x pending 0x%08x active 0x%08x; "
+                        "physical enabled 0x%08x pending 0x%08x active 0x%08x; taken 0x%08x\n",
+                        32 * i, 32 * i + 31, vgic.ReadGicdRegister(0x100 + 4 * i, 4), vgic.ReadGicdRegister(0x200 + 4 * i, 4),
+                        vgic.ReadGicdRegister(0x300 + 4 * i, 4), gicd->isenabler[i], gicd->ispendr[i], gicd->isactiver[i],
+                        g_interruptsSeen[i]
+                    );
+                }
+            }
+        }
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        if (elapsed >= AlternateBootLogSaveTicks()) {
+            SaveAlternateBootLog("isn't up after 60s");
+        }
+#endif
+    }
+
+    bool HotSwap::HandleSecureMonitorCall(ExceptionStackFrame *frame, u32 smcId, u32 functionId)
+    {
+        // The first ones, to see how far its boot gets, but for the kernel's random numbers and register accesses and
+        // the user crypto ones (hundreds of them, early on), only counted, and the log lines (their text is logged);
+        // with the time since it started, in ms. Development aid: on coldboot as well (since the first one), to
+        // compare with a boot that comes up.
+        constexpr u32 GenerateRandomBytesKernelFunctionId = 0xC3000005;
+        constexpr u32 ReadWriteRegisterFunctionId = 0xC3000008;
+        constexpr u32 UserCryptoFunctionId = 0xC3000007;
+        constexpr u32 HotSwapLogFunctionId = 0xC6000012;
+        if (!g_alternateInstanceRunning) {
+            if (!currentCoreCtx->IsColdboot()) {
+                return false;
+            }
+            if (g_coldbootTraceStartTicks == 0) {
+                g_coldbootTraceStartTicks = GetTicks();
+            }
+            if ((smcId == 1 && (functionId == GenerateRandomBytesKernelFunctionId || functionId == ReadWriteRegisterFunctionId)) ||
+                (smcId == 0 && functionId == UserCryptoFunctionId)) {
+                g_coldbootCountedSmcs++;
+            } else if (functionId != HotSwapLogFunctionId && g_coldbootSmcsLogged < MaxColdbootSmcsLogged) {
+                g_coldbootSmcsLogged++;
+                DEBUG(
+                    "EL2: coldboot trace at %lu ms (core %u, %u counted): smc #%u 0x%08x x1 0x%lx x2 0x%lx x3 0x%lx\n",
+                    (GetTicks() - g_coldbootTraceStartTicks) * 1000 / THERMOSPHERE_GET_SYSREG(cntfrq_el0),
+                    currentCoreCtx->GetCoreId(), g_coldbootCountedSmcs, smcId, functionId, frame->ReadRegister(1),
+                    frame->ReadRegister(2), frame->ReadRegister(3)
+                );
+            }
+            return false;
+        }
+
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+        // Not forever: a boot that keeps calling us but never comes up (black screen, no USB) gets reset as well
+        if (g_alternateBootWatchdog && GetTicks() - g_alternateBootStartTicks < AlternateBootMaxTicks()) {
+            platform::SetWatchdog(AlternateBootWatchdogSeconds);
+        }
+#endif
+
+        // As above, but for the kernel's register accesses outside the memory controller's SMMU registers (the many
+        // ones at boot): logged (the EMC's among them, should its clock be changed)
+        g_lastAlternateSmc = (static_cast<u64>(smcId) << 32) | functionId;
+        g_lastAlternateSmcArgument = frame->ReadRegister(1);
+        // (its kernel's flood of SMMU register writes is over after 4s: from then on, all are logged)
+        const bool smmuAccess = functionId == ReadWriteRegisterFunctionId && (frame->ReadRegister(1) & ~0xFFFul) == 0x70019000 &&
+                                GetTicks() - g_alternateBootStartTicks < 4 * THERMOSPHERE_GET_SYSREG(cntfrq_el0);
+        if ((smcId == 1 && (functionId == GenerateRandomBytesKernelFunctionId || smmuAccess)) ||
+            (smcId == 0 && functionId == UserCryptoFunctionId)) {
+            g_alternateRandomSmcs++;
+        } else if (functionId != HotSwapLogFunctionId && g_alternateSmcsLogged < MaxAlternateSmcsLogged) {
+            g_alternateSmcsLogged++;
+            DEBUG(
+                "EL2: hot swap: other instance at %lu ms (core %u, %u counted): smc #%u 0x%08x x1 0x%lx x2 0x%lx x3 0x%lx\n",
+                (GetTicks() - g_alternateBootStartTicks) * 1000 / THERMOSPHERE_GET_SYSREG(cntfrq_el0), currentCoreCtx->GetCoreId(),
+                g_alternateRandomSmcs, smcId, functionId, frame->ReadRegister(1), frame->ReadRegister(2), frame->ReadRegister(3)
+            );
+        }
+
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        // It asks for a reboot or a shutdown (secure monitor configuration items ExosphereNeedsReboot,
+        // ExosphereNeedsShutdown), its boot sysmodule is about to power off or reboot (our build of it says so first,
+        // with a configuration item of 0x6 << 28: see its NotifyHypervisorOfPowerOff), or it isn't up after 60s: our
+        // log to the SD card first
+        const u64 item = frame->ReadRegister(1);
+        if (smcId == 0 && functionId == SetConfigUserFunctionId && (item == 65001 || item == 65002)) {
+            SaveAlternateBootLog("asks for a reboot or a shutdown");
+        } else if (smcId == 0 && functionId == GetConfigUserFunctionId && (item >> 28) == 0x6 && item <= 0xFFFFFFFFu) {
+            DEBUG(
+                "EL2: hot swap: its boot sysmodule %s from line %lu of the file with name sum 0x%02lx\n",
+                (item & BIT(24)) != 0 ? "reboots" : "powers off", item & 0xFFFF, (item >> 16) & 0xFF
+            );
+            SaveAlternateBootLog("powers off from its boot sysmodule");
+        } else if (g_alternateBootWatchdog && GetTicks() - g_alternateBootStartTicks >= AlternateBootLogSaveTicks()) {
+            SaveAlternateBootLog("isn't up after 60s");
+        }
+#endif
+
+        EmummcConfiguration cfg;
+        std::memcpy(&cfg, g_alternateImageHeader.emummcConfiguration, sizeof(cfg));
+        const bool emummcActive = cfg.type != 0;
+
+        if ((smcId == 0 && functionId == GetConfigUserFunctionId) || (smcId == 1 && functionId == GetConfigKernelFunctionId)) {
+            const u64 item = frame->ReadRegister(1);
+            if (item != ExosphereAllowCalWritesConfigItem && item != ExosphereEmummcTypeConfigItem) {
+                return false;
+            }
+
+            // Writing the calibration data (PRODINFO) is allowed on an emuMMC. On the sysMMC, exosphere has a
+            // setting for it, which is only known for the booted instance: we say no, which is its default.
+            frame->WriteRegister(0, 0);
+            frame->WriteRegister(1, emummcActive ? 1 : 0);
+            return true;
+        } else if (functionId == GetEmummcConfigFunctionId) {
+            frame->WriteRegister(0, GetEmummcConfig(frame, cfg));
+            return true;
+        } else if (smcId == 0 && functionId == SetConfigUserFunctionId && frame->ReadRegister(1) == ExosphereApiVersionConfigItem) {
+            // The booted instance set it (both run the same firmware, see LoadAlternateImage): its boot sysmodule
+            // aborts if refused. That one is running: its boot made it this far
+            DEBUG("EL2: hot swap: the other instance's boot sysmodule is up\n");
+            frame->WriteRegister(0, 0);
+            return true;
+        }
+
+        return false;
+    }
+
+    void HotSwap::HandleFsCall(ExceptionStackFrame *frame, u32 functionId)
+    {
+        // Note: these go through the function and not the DEBUG macro on purpose, as the guests' consoles do
+        switch (functionId) {
+            case FsSleepFunctionId:
+                g_fsSleepResult = frame->ReadRegister(1);
+                DebugLog("EL2: hot swap: FS on its way to sleep, result 0x%lx\n", *g_fsSleepResult);
+                break;
+            case FsWakeFunctionId:
+                g_fsSleepResult.reset();
+                DebugLog("EL2: hot swap: FS woke up, result 0x%lx\n", frame->ReadRegister(1));
+                break;
+            case LogFunctionId: {
+                char text[6 * sizeof(u64) + 1] = {};
+                for (u32 i = 0; i < 6; i++) {
+                    const u64 chunk = frame->ReadRegister(1 + i);
+                    std::memcpy(text + i * sizeof(u64), &chunk, sizeof(u64));
+                }
+                DebugLog("[FS] %s\n", text);
+                break;
+            }
+            default:
+                break;
+        }
+
+        frame->WriteRegister(0, 0);
+    }
+
+    std::optional<u64> HotSwap::GetFsSleepResult()
+    {
+        return g_fsSleepResult;
+    }
+
+}

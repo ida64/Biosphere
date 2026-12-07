@@ -17,11 +17,15 @@
  */
 
 #include <stdlib.h>
+#include <stdio.h>
 
 #include "emummc.h"
 #include "emummc_ctx.h"
 #include "../utils/fatal.h"
 #include "../libs/fatfs/diskio.h"
+#include "../hotswap/hotswap_codes.h"
+#include "../hotswap/hotswap.h"
+#include "../nx/smc.h"
 
 static bool sdmmc_first_init = false;
 static bool storageSDinitialized = false;
@@ -231,11 +235,13 @@ bool sdmmc_initialize(void)
 {
     if (!storageSDinitialized)
     {
+        hotswap_log("emuMMC: SD init");
         int retries = 3;
         while (retries)
         {
             if (nx_sd_initialize(false))
             {
+                hotswap_log("emuMMC: SD up");
                 storageSDinitialized = true;
 
                 // Init file based emummc.
@@ -247,6 +253,7 @@ bool sdmmc_initialize(void)
                         fat_mounted = true;
 
                     _file_based_emmc_initialize();
+                    hotswap_log("emuMMC: files open");
                 }
 
                 // Check if nand patrol offset is inside limits.
@@ -255,6 +262,7 @@ bool sdmmc_initialize(void)
                 break;
             }
 
+            hotswap_log("emuMMC: SD init failed");
             retries--;
         }
 
@@ -263,6 +271,118 @@ bool sdmmc_initialize(void)
     }
 
     return storageSDinitialized;
+}
+
+// Hot swap (hotswap/hotswap.c), emuMMC instance, on FS's main thread at sleep, with FS's SD port and SD card
+// manager locks held and FS's SD caches dropped. Writes back our FatFs window while the card is still ours,
+// then powers the card down: with FS's own sdmmc Deactivate when FS has the card active (our controller
+// close hook skips it for the SD), else with our driver. Our driver then fails I/O without touching the card
+// until sdmmc_hotswap_wake.
+// Returns 0 or a HOTSWAP_SLEEP_* code (hotswap_codes.h).
+uint64_t sdmmc_hotswap_sleep(bool fs_device_active)
+{
+    uint64_t reason = HOTSWAP_SLEEP_OK;
+
+    lock_mutex(sd_mutex);
+    lock_mutex(nand_mutex);
+
+    if ((emuMMC_ctx.EMMC_Type == emuMMC_SD_File) && fat_mounted)
+    {
+        FRESULT res = f_sync_window(&f_emu.sd_fs);
+        if (res != FR_OK)
+            reason = HOTSWAP_CODE(HOTSWAP_SLEEP_EMUMMC_SYNC_FAILED, res);
+        f_invalidate_window(&f_emu.sd_fs);
+    }
+
+    if (fs_device_active)
+    {
+        sdmmc_accessor_t *_this = sdmmc_accessor_get(FS_SDMMC_SD);
+        uint64_t rc = _this->vtab->sdmmc_accessor_controller_close(_this);
+        if (rc != 0 && reason == HOTSWAP_SLEEP_OK)
+            reason = HOTSWAP_CODE(HOTSWAP_SLEEP_DEACTIVATE_FAILED, rc);
+    }
+    else if (storageSDinitialized)
+    {
+        if (!sdmmc_storage_end(&sd_storage))
+        {
+            sdmmc_end(&sd_sdmmc);
+            if (reason == HOTSWAP_SLEEP_OK)
+                reason = HOTSWAP_CODE(HOTSWAP_SLEEP_EMUMMC_END_FAILED, 0);
+        }
+    }
+
+    // Forget the card: I/O fails until sdmmc_hotswap_wake, and the boot power-loss check in
+    // _sdmmc_ensure_initialized must not try to re-initialize it meanwhile.
+    sd_storage.initialized = 0;
+    storageSDinitialized = false;
+    init_done = true;
+
+    unlock_mutex(nand_mutex);
+    unlock_mutex(sd_mutex);
+
+    return reason;
+}
+
+// Hot swap, emuMMC instance, at wake, before FS's Activate: the card must come up from a power-off for a full
+// identification (another system may have left it powered, in 1.8V signalling), and FS's power control
+// believes it off since its Deactivate at sleep.
+void sdmmc_hotswap_wake_power_off(void)
+{
+    lock_mutex(sd_mutex);
+    lock_mutex(nand_mutex);
+
+    if (sdmmc_get_sd_power_enabled())
+        sdmmc1_disable_power();
+
+    unlock_mutex(nand_mutex);
+    unlock_mutex(sd_mutex);
+}
+
+// Hot swap, emuMMC instance, on FS's main thread at wake, before anything uses the card.
+// fs_device_active: FS activated the card again (a full identification by its driver, which leaves it selected,
+// in transfer state, with the host controller set up): our driver goes on with it, as after FS's Activate at
+// boot, and checks it with a read (on failure, our driver's own retries re-initialize the card). Else our
+// driver initializes the card itself, from a power-off.
+// The card may have been used by another system meanwhile: file-based emuMMC reads every FAT and directory
+// sector afresh (our image files themselves are only ever written by us).
+// Returns whether our driver has the card again.
+bool sdmmc_hotswap_wake(bool fs_device_active)
+{
+    static u8 __attribute__((aligned(0x40))) sector[512];
+    bool initialized = false;
+
+    lock_mutex(sd_mutex);
+    lock_mutex(nand_mutex);
+
+    _current_accessor = sdmmc_accessor_get(FS_SDMMC_SD);
+
+    if (fs_device_active && sd_storage.sdmmc != NULL)
+    {
+        sd_storage.initialized = 1;
+        initialized = sdmmc_storage_read(&sd_storage, 0, 1, sector);
+    }
+    else
+    {
+        if (sdmmc_get_sd_power_enabled())
+            sdmmc1_disable_power();
+
+        for (int retries = 3; retries && !initialized; retries--)
+            initialized = nx_sd_initialize(false);
+    }
+
+    if (initialized)
+    {
+        storageSDinitialized = true;
+        if ((emuMMC_ctx.EMMC_Type == emuMMC_SD_File) && fat_mounted)
+            f_invalidate_window(&f_emu.sd_fs);
+    }
+    else
+        sd_storage.initialized = 0;
+
+    unlock_mutex(nand_mutex);
+    unlock_mutex(sd_mutex);
+
+    return initialized;
 }
 
 sdmmc_accessor_t *sdmmc_accessor_get(int mmc_id)
@@ -413,7 +533,15 @@ uint64_t sdmmc_wrapper_controller_open(int mmc_id)
         if (mmc_id == FS_SDMMC_SD)
             mutex_lock_handler(FS_SDMMC_EMMC); // Recursive Mutex, handler will lock SD as well if custom_driver
 
+        // Hot swap development: to the hypervisor's log
+        char text[48] = {0};
+        snprintf(text, sizeof(text), "emuMMC: FS opens mmc %d", mmc_id);
+        smcHotSwapLog(text);
+
         result = _this->vtab->sdmmc_accessor_controller_open(_this);
+
+        snprintf(text, sizeof(text), "emuMMC: mmc %d open: 0x%lx", mmc_id, (unsigned long)result);
+        smcHotSwapLog(text);
 
         // Unlock eMMC.
         if (mmc_id == FS_SDMMC_SD)
@@ -464,6 +592,16 @@ uint64_t sdmmc_wrapper_read(void *buf, uint64_t bufSize, int mmc_id, unsigned in
 
     if (_this != NULL)
     {
+        // Hot swap development: the first read of each device to the hypervisor's log
+        static bool read_logged[4] = {false};
+        if (mmc_id >= 0 && mmc_id < 4 && !read_logged[mmc_id])
+        {
+            read_logged[mmc_id] = true;
+            char text[48] = {0};
+            snprintf(text, sizeof(text), "emuMMC: FS reads mmc %d sector %u", mmc_id, sector);
+            smcHotSwapLog(text);
+        }
+
         if (mmc_id == FS_SDMMC_EMMC || mmc_id == FS_SDMMC_SD)
         {
             mutex_lock_handler(mmc_id);

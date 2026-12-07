@@ -1,0 +1,14 @@
+/*
+    Layout in the memory set aside for us (and the secondary guests, if any) at the top of DRAM, see
+    src/hvisor_boot_info.hpp. The loader puts us at the start of it; if it couldn't, we move there on boot
+    (see start.s). What matters here is where things are relative to one another, within the first 2MB of
+    that memory: the addresses themselves are only placeholders.
+*/
+MEMORY
+{
+    NULL  : ORIGIN = 0,             LENGTH = 0x1000
+    main  : ORIGIN = 0x80000000,    LENGTH = 0x40000
+    temp  : ORIGIN = 0x80040000,    LENGTH = 0x1C0000
+}
+
+__hypervisor_memory_size__ = 0x200000;

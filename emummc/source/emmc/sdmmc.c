@@ -26,8 +26,10 @@
 #include "../utils/util.h"
 #include "../utils/fatal.h"
 #include "../emuMMC/emummc.h"
+#include "../nx/smc.h"
 
-#define DPRINTF(...) //fprintf(stdout, __VA_ARGS__)
+// Hot swap development: the init steps to the hypervisor's log (48 characters a line)
+#define DPRINTF(...) do { char _dprintf_text[48] = {0}; snprintf(_dprintf_text, sizeof(_dprintf_text), __VA_ARGS__); smcHotSwapLog(_dprintf_text); } while (0)
 
 sdmmc_accessor_t *_current_accessor = NULL;
 bool sdmmc_memcpy_buf = false;

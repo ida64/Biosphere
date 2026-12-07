@@ -920,6 +920,30 @@ namespace ams::sdmmc::impl {
         m_sd_card_device.Awaken();
     }
 
+    #if defined(ATMOSPHERE_IS_THERMOSPHERE)
+    Result SdCardDeviceAccessor::AwakenAdoptedSdCard(u32 *out_device_status, u16 rca, u32 memory_capacity, bool is_uhs_i_mode) {
+        /* Acquire exclusive access to the device. */
+        AMS_SDMMC_LOCK_SD_CARD_DEVICE_MUTEX();
+        AMS_ABORT_UNLESS(!m_is_initialized);
+
+        /* The card as the other driver left it: active, asleep. */
+        BaseDeviceAccessor::SetDevice(std::addressof(m_sd_card_device));
+        m_is_initialized = true;
+        m_sd_card_device.SetRca(rca);
+        m_sd_card_device.SetHighCapacity(true);
+        m_sd_card_device.SetMemoryCapacity(memory_capacity);
+        m_sd_card_device.SetUhsIMode(is_uhs_i_mode);
+        m_sd_card_device.SetActive();
+        m_sd_card_device.PutToSleep();
+
+        /* As AwakenSdCard: the host controller, then the card's status at its address. Awake either way, so that */
+        /* PutSdCardToSleep puts the controller back to sleep. */
+        ON_SCOPE_EXIT { m_sd_card_device.Awaken(); };
+        R_TRY(BaseDeviceAccessor::GetHostController()->Awaken());
+        R_RETURN(BaseDeviceAccessor::IssueCommandSendStatus(out_device_status, 0));
+    }
+    #endif
+
     Result SdCardDeviceAccessor::GetSdCardScr(void *dst, size_t dst_size) const {
         /* Acquire exclusive access to the device. */
         AMS_SDMMC_LOCK_SD_CARD_DEVICE_MUTEX();

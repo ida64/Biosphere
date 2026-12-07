@@ -27,6 +27,7 @@
 #include "emuMMC/emummc.h"
 #include "emuMMC/emummc_ctx.h"
 #include "FS/FS_offsets.h"
+#include "hotswap/hotswap.h"
 #include "utils/fatal.h"
 
 // Prototypes
@@ -68,9 +69,11 @@ static const fs_offsets_t *fs_offsets;
 #define GENERATE_ADD(register, register_target, value) (0x91000000 | value << 10 | register << 5 | register_target)
 #define GENERATE_ADRP(register, page_addr) (0x90000000 | ((((page_addr) >> 12) & 0x3) << 29) | ((((page_addr) >> 12) & 0x1FFFFC) << 3) | ((register) & 0x1F))
 #define GENERATE_BRANCH(source, destination) (0x14000000 | ((((destination) - (source)) >> 2) & 0x3FFFFFF))
+#define GENERATE_BL(source, destination) (0x94000000 | ((((destination) - (source)) >> 2) & 0x3FFFFFF))
 #define GENERATE_NOP() (0xD503201F)
 
 #define INJECT_HOOK(offset, destination) hook_function(INJECT_OFFSET(uintptr_t, offset), (uintptr_t)&destination)
+#define INJECT_CALL(offset, destination) hook_call(INJECT_OFFSET(uintptr_t, offset), (uintptr_t)&destination)
 #define INJECT_HOOK_RELATIVE(offset, relative_destination) hook_function(INJECT_OFFSET(uintptr_t, offset), INJECT_OFFSET(uintptr_t, offset) + relative_destination)
 #define INJECT_NOP(offset) write_nop(INJECT_OFFSET(uintptr_t, offset))
 
@@ -260,6 +263,17 @@ void hook_function(uintptr_t source, uintptr_t target)
     _write32(source, branch_opcode);
 }
 
+void hook_call(uintptr_t source, uintptr_t target)
+{
+    u32 bl_opcode = GENERATE_BL(source, target);
+    _write32(source, bl_opcode);
+}
+
+static bool _is_call(uintptr_t source, uintptr_t destination)
+{
+    return *(volatile u32 *)source == GENERATE_BL(source, destination);
+}
+
 void write_nop(uintptr_t source)
 {
     _write32(source, GENERATE_NOP());
@@ -326,6 +340,30 @@ void write_nops(void)
     {
         INJECT_NOP(fs_offsets->sd_das_init);
     }
+}
+
+// Hot swap: replaces FS's PSC handler calls to the device sleep and awaken (see hotswap/hotswap.c)
+void setup_hotswap_hooks(void)
+{
+    const fs_hotswap_offsets_t *offsets = get_fs_hotswap_offsets(emuMMC_ctx.fs_ver);
+    if (offsets == NULL)
+    {
+        hotswap_log("hot swap: unsupported FS version, no hooks");
+        return;
+    }
+
+    if (!_is_call(INJECT_OFFSET(uintptr_t, offsets->sleep_call), INJECT_OFFSET(uintptr_t, offsets->sleep_target)) ||
+        !_is_call(INJECT_OFFSET(uintptr_t, offsets->wake_call), INJECT_OFFSET(uintptr_t, offsets->wake_target)))
+    {
+        hotswap_log("hot swap: unexpected FS code, no hooks");
+        return;
+    }
+
+    hotswap_init(FS_CODE_BASE, offsets, emuMMC_ctx.EMMC_Type != emuMMC_EMMC);
+    INJECT_CALL(offsets->sleep_call, hotswap_sleep_hook);
+    INJECT_CALL(offsets->wake_call, hotswap_wake_hook);
+
+    hotswap_log(emuMMC_ctx.EMMC_Type != emuMMC_EMMC ? "hot swap: FS hooks in (emuMMC)" : "hot swap: FS hooks in (sysMMC)");
 }
 
 static void load_emummc_ctx(void)
@@ -425,12 +463,26 @@ void __init()
 
     _init_process_handle();
     _map_fs_rw();
-    setup_hooks();
-    populate_function_pointers();
-    write_nops();
-    setup_nintendo_paths();
+    if (emuMMC_ctx.EMMC_Type == emuMMC_EMMC)
+    {
+        // No emulation (sysMMC): FS keeps its own NAND, SD and paths. Only the rtld patch every injection needs.
+        INJECT_HOOK_RELATIVE(fs_offsets->rtld, fs_offsets->rtld_destination);
+    }
+    else
+    {
+        setup_hooks();
+        populate_function_pointers();
+        write_nops();
+        setup_nintendo_paths();
+    }
+    if (hotswap_is_active())
+        setup_hotswap_hooks();
     _unmap_fs_rw();
 
-    clock_enable_i2c5();
-    i2c_init();
+    // Our SD driver's PMIC access, for the emulation only
+    if (emuMMC_ctx.EMMC_Type != emuMMC_EMMC)
+    {
+        clock_enable_i2c5();
+        i2c_init();
+    }
 }

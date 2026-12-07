@@ -128,6 +128,16 @@ namespace ams::secmon {
         /* Disable crypto operations after reboot. */
         reg::Write(PMC + APBDEV_PMC_CRYPTO_OP, 0);
 
+        /* With a hypervisor, what is on the screen when this happens is likely the only clue as to why. */
+        /* Keep it there: stop rather than reboot. Note that x18 may not point to our context here, */
+        /* we can get there from an exception taken from a lower exception level. */
+        const auto &config = *MemoryRegionVirtualTzramConfigurationData.GetPointer<SecureMonitorConfiguration>();
+        if (config.IsHypervisorEnabled()) {
+            while (true) {
+                __asm__ __volatile__("wfi" ::: "memory");
+            }
+        }
+
         while (true) {
             wdt::Reboot();
         }

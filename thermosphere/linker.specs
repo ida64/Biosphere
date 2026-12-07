@@ -1,7 +1,4 @@
 %rename link                old_link
 
 *link:
-%(old_link) -T %:getenv(TOPDIR /linker.ld) --nmagic --gc-sections
-
-*startfile:
-crti%O%s crtbegin%O%s
+%(old_link) -T %:getenv(TOPDIR /%:getenv(MEMORY_LAYOUT .mem)) -T %:getenv(TOPDIR /linker.ld) -no-pie --nmagic --gc-sections

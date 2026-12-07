@@ -233,7 +233,12 @@ namespace ams::nxboot {
 
     }
 
+    /* Callable again with another configuration: the storages are those of the last call (see hot swap). */
     void InitializeEmummc(bool emummc_enabled, const secmon::EmummcConfiguration &emummc_cfg) {
+        g_boot0_storage    = nullptr;
+        g_user_storage     = nullptr;
+        g_package2_storage = nullptr;
+
         Result result;
         if (emummc_enabled) {
             /* Get sd card size. */

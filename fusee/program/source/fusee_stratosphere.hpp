@@ -18,8 +18,26 @@
 
 namespace ams::nxboot {
 
-    u32 ConfigureStratosphere(const u8 *nn_package2, ams::TargetFirmware target_firmware, bool emummc_enabled, bool nogc_enabled);
+    /* allow_fs_replacement: whether a KIP in sdmc:/atmosphere/kips may replace FS. */
+    u32 ConfigureStratosphere(const u8 *nn_package2, ams::TargetFirmware target_firmware, bool emummc_enabled, bool nogc_enabled, bool allow_fs_replacement);
 
-    void RebuildPackage2(ams::TargetFirmware target_firmware, bool emummc_enabled);
+    /* Forgets what ConfigureStratosphere decided, so that it can be run again (for the other Horizon instance). */
+    void ResetStratosphereConfiguration();
+
+    /* Writes the kernel payload (mesosphere then the INI1, as configured) at payload_data; returns its size. */
+    u32 ComposeKernelPayload(u8 *payload_data, ams::TargetFirmware target_firmware, bool emummc_enabled);
+
+    void RebuildPackage2(ams::TargetFirmware target_firmware, bool emummc_enabled, bool hypervisor_enabled);
+
+    /* The memory to be set aside for the hypervisor and its other guests (none: size 0), and how much of it, from */
+    /* its start, no device may reach (the rest is the hypervisor's DMA window). */
+    void GetHypervisorMemoryReservation(u64 *out_address, u64 *out_size, u64 *out_protected_size);
+
+    /* Sets aside room for the other Horizon instance too (hot swap). Before anything asks for the reservation. */
+    void EnableHotSwapArea();
+    u64 GetHotSwapAreaSize();
+
+    /* Tells the hypervisor (in the package2 RebuildPackage2 built) where the other instance's image is. */
+    void SetHotSwapImageAddress(u64 address);
 
 }

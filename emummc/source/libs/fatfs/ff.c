@@ -4323,8 +4323,37 @@ FRESULT f_sync (
 	LEAVE_FF(fs, res);
 }
 
+
+
+/*-----------------------------------------------------------------------*/
+/* Write back the volume's sector window (hot swap: while the card is    */
+/* still ours, before another system may change the volume)            */
+/*-----------------------------------------------------------------------*/
+
+FRESULT f_sync_window (
+	FATFS* fs		/* Filesystem object */
+)
+{
+	return sync_window(fs);
+}
+
 #endif /* !FF_FS_READONLY */
 
+
+
+/*-----------------------------------------------------------------------*/
+/* Forget the volume's sector window, so that the next access reads the  */
+/* sector from the card again (hot swap: another system may have        */
+/* changed the volume). Anything not written back is dropped.           */
+/*-----------------------------------------------------------------------*/
+
+void f_invalidate_window (
+	FATFS* fs		/* Filesystem object */
+)
+{
+	fs->wflag = 0;
+	fs->winsect = 0xFFFFFFFF;
+}
 
 
 

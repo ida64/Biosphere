@@ -139,8 +139,8 @@ namespace ams::mitm {
             /* maintaining an open reference prevents cleanly the issue of "automatic" updaters selecting the incorrect */
             /* zip, and encourages good updating hygiene -- atmosphere should not be updated on SD while HOS is alive. */
             {
-                R_ABORT_UNLESS(mitm::fs::OpenSdFile(std::addressof(g_package3_file),     "/atmosphere/package3", ams::fs::OpenMode_Read));
-                R_ABORT_UNLESS(mitm::fs::OpenSdFile(std::addressof(g_stratosphere_file), "/atmosphere/stratosphere.romfs",  ams::fs::OpenMode_Read));
+                R_ABORT_UNLESS(mitm::fs::OpenSdFile(std::addressof(g_package3_file),     "/atmosphere/thermosphere/package3", ams::fs::OpenMode_Read));
+                R_ABORT_UNLESS(mitm::fs::OpenSdFile(std::addressof(g_stratosphere_file), "/atmosphere/thermosphere/stratosphere.romfs",  ams::fs::OpenMode_Read));
             }
         }
 

@@ -39,6 +39,21 @@ namespace ams::nxboot {
 
         constinit secmon::EmummcConfiguration g_emummc_cfg = {};
 
+        /* Hot swap (see thermosphere's hvisor_hot_swap_image.hpp): the other Horizon instance, as configured in */
+        /* HotSwapIniPath. Its image is staged at HotSwapImageStagingAddress, below 4GB for us to reach and above */
+        /* everything we allocate, until the hypervisor moves it into the memory set aside for it. */
+        constexpr const char HotSwapIniPath[] = "sdmc:/atmosphere/thermosphere/hotswap.ini";
+        constexpr uintptr_t HotSwapImageStagingAddress = 0xE0000000;
+        constinit bool g_hot_swap_configured = false;
+        constinit bool g_hot_swap_is_emummc = false;
+        constinit secmon::EmummcConfiguration g_hot_swap_emummc_cfg = {};
+
+        /* The shared exosphere.ini, then the hypervisor build's own (see fusee_main.cpp), whose entries win */
+        constexpr const char *ExosphereIniPaths[] = { "sdmc:/exosphere.ini", "sdmc:/atmosphere/thermosphere/exosphere.ini" };
+
+        /* Debugging aid for the hypervisor, which can log to our framebuffer if it stays on the screen. */
+        constinit bool g_keep_display_on = false;
+
         void DeriveAllKeys(const fuse::SocType soc_type) {
             /* If on erista, run the TSEC keygen firmware. */
             if (soc_type == fuse::SocType_Erista) {
@@ -124,9 +139,13 @@ namespace ams::nxboot {
             return R_SUCCEEDED(fs::GetEntryType(std::addressof(entry_type), std::addressof(archive), path)) && entry_type == fs::DirectoryEntryType_File;
         }
 
-        bool ConfigureEmummc() {
+        /* An emuMMC as described in section_name of ini_path, with the keys of emummc.ini; enable_key says */
+        /* whether it's the one to use. Returns that; *out is then fully set, otherwise only its id and Nintendo */
+        /* path are (type none). */
+        bool ParseEmummcConfiguration(secmon::EmummcConfiguration *out, const char *ini_path, const char *section_name, const char *enable_key) {
             /* Set magic. */
-            g_emummc_cfg.base_cfg.magic = secmon::EmummcBaseConfiguration::Magic;
+            *out = {};
+            out->base_cfg.magic = secmon::EmummcBaseConfiguration::Magic;
 
             /* Parse ini. */
             bool enabled = false;
@@ -136,16 +155,16 @@ namespace ams::nxboot {
             const char *n_path = "";
             {
                 IniSectionList sections;
-                if (ParseIniSafe(sections, "sdmc:/emummc/emummc.ini")) {
+                if (ParseIniSafe(sections, ini_path)) {
                     for (const auto &section : sections) {
-                        /* We only care about the [emummc] section. */
-                        if (std::strcmp(section.name, "emummc")) {
+                        /* We only care about our section. */
+                        if (std::strcmp(section.name, section_name)) {
                             continue;
                         }
 
                         /* Handle individual fields. */
                         for (const auto &entry : section.kv_list) {
-                            if (std::strcmp(entry.key, "enabled") == 0) {
+                            if (std::strcmp(entry.key, enable_key) == 0) {
                                 enabled = entry.value[0] != '0';
                             } else if (std::strcmp(entry.key, "id") == 0) {
                                 id = ParseHexInteger(entry.value);
@@ -162,25 +181,70 @@ namespace ams::nxboot {
             }
 
             /* Set values parsed from config. */
-            g_emummc_cfg.base_cfg.id = id;
-            std::strncpy(g_emummc_cfg.emu_dir_path.str, n_path, sizeof(g_emummc_cfg.emu_dir_path.str));
-            g_emummc_cfg.emu_dir_path.str[sizeof(g_emummc_cfg.emu_dir_path.str) - 1] = '\x00';
+            out->base_cfg.id = id;
+            std::strncpy(out->emu_dir_path.str, n_path, sizeof(out->emu_dir_path.str));
+            out->emu_dir_path.str[sizeof(out->emu_dir_path.str) - 1] = '\x00';
 
             if (enabled) {
                 if (sector > 0) {
-                    g_emummc_cfg.base_cfg.type = secmon::EmummcType_Partition;
-                    g_emummc_cfg.partition_cfg.start_sector = sector;
+                    out->base_cfg.type = secmon::EmummcType_Partition;
+                    out->partition_cfg.start_sector = sector;
                 } else if (path[0] != '\x00' && IsDirectoryExist(path)) {
-                    g_emummc_cfg.base_cfg.type = secmon::EmummcType_File;
+                    out->base_cfg.type = secmon::EmummcType_File;
 
-                    std::strncpy(g_emummc_cfg.file_cfg.path.str, path, sizeof(g_emummc_cfg.file_cfg.path.str));
-                    g_emummc_cfg.file_cfg.path.str[sizeof(g_emummc_cfg.file_cfg.path.str) - 1] = '\x00';
+                    std::strncpy(out->file_cfg.path.str, path, sizeof(out->file_cfg.path.str));
+                    out->file_cfg.path.str[sizeof(out->file_cfg.path.str) - 1] = '\x00';
                 } else {
-                    ShowFatalError("Invalid emummc setting!\n");
+                    ShowFatalError("Invalid emummc setting in %s!\n", ini_path);
                 }
             }
 
             return enabled;
+        }
+
+        bool ConfigureEmummc() {
+            return ParseEmummcConfiguration(std::addressof(g_emummc_cfg), "sdmc:/emummc/emummc.ini", "emummc", "enabled");
+        }
+
+        /* Whether exosphere.ini (the shared one, then the hypervisor build's own) asks for the hypervisor */
+        bool IsHypervisorRequested() {
+            bool enabled = false;
+            for (const char *ini_path : ExosphereIniPaths) {
+                IniSectionList sections;
+                if (ParseIniSafe(sections, ini_path)) {
+                    for (const auto &section : sections) {
+                        if (std::strcmp(section.name, "exosphere")) {
+                            continue;
+                        }
+                        for (const auto &entry : section.kv_list) {
+                            if (std::strcmp(entry.key, "enable_hypervisor") == 0) {
+                                enabled = entry.value[0] == '1';
+                            }
+                        }
+                    }
+                }
+            }
+            return enabled;
+        }
+
+        /* hotswap.ini, [hotswap] section: emummc=1 and the keys of emummc.ini (path or sector, id, nintendo_path) */
+        /* for an emuMMC, emummc=0 for the sysMMC. It has to be another instance than the one we boot. Hot swap */
+        /* needs the hypervisor: without it, there's none. */
+        void ConfigureHotSwap(bool booting_emummc) {
+            if (!IsFileExist(HotSwapIniPath) || !IsHypervisorRequested()) {
+                return;
+            }
+
+            g_hot_swap_is_emummc = ParseEmummcConfiguration(std::addressof(g_hot_swap_emummc_cfg), HotSwapIniPath, "hotswap", "emummc");
+            if (!g_hot_swap_is_emummc && !booting_emummc) {
+                ShowFatalError("%s: the other Horizon instance is the sysMMC, which we're booting!\n", HotSwapIniPath);
+            }
+            if (g_hot_swap_is_emummc && booting_emummc && std::memcmp(std::addressof(g_hot_swap_emummc_cfg), std::addressof(g_emummc_cfg), sizeof(g_emummc_cfg)) == 0) {
+                ShowFatalError("%s: the other Horizon instance is the emuMMC we're booting!\n", HotSwapIniPath);
+            }
+
+            g_hot_swap_configured = true;
+            EnableHotSwapArea();
         }
 
         u8 *LoadPackage1(fuse::SocType soc_type) {
@@ -282,13 +346,9 @@ namespace ams::nxboot {
             ShowFatalError("Unable to identify package1!\n");
         }
 
-        u8 *LoadBootConfigAndPackage2() {
+        /* The current storage's package2, decrypted (see InitializeEmummc). */
+        u8 *LoadPackage2() {
             Result result;
-
-            /* Load boot config. */
-            if (R_FAILED((result = ReadPackage2(0, secmon::MemoryRegionPhysicalIramBootConfig.GetPointer<void>(), secmon::MemoryRegionPhysicalIramBootConfig.GetSize())))) {
-                ShowFatalError("Failed to read boot config: 0x%08" PRIx32 "!\n", result.GetValue());
-            }
 
             /* Read package2 header. */
             u8 *package2;
@@ -313,6 +373,15 @@ namespace ams::nxboot {
             DecryptPackage2(package2);
 
             return package2;
+        }
+
+        u8 *LoadBootConfigAndPackage2() {
+            /* Load boot config. */
+            if (const Result result = ReadPackage2(0, secmon::MemoryRegionPhysicalIramBootConfig.GetPointer<void>(), secmon::MemoryRegionPhysicalIramBootConfig.GetSize()); R_FAILED(result)) {
+                ShowFatalError("Failed to read boot config: 0x%08" PRIx32 "!\n", result.GetValue());
+            }
+
+            return LoadPackage2();
         }
 
         constexpr inline const u8 PkcModulusErista[0x100] = {
@@ -493,7 +562,8 @@ namespace ams::nxboot {
             }
         }
 
-        void ConfigureExosphere(fuse::SocType soc_type, ams::TargetFirmware target_firmware, bool emummc_enabled, u32 fs_version) {
+        /* Returns whether the kernel is to run under the hypervisor. */
+        bool ConfigureExosphere(fuse::SocType soc_type, ams::TargetFirmware target_firmware, bool emummc_enabled, u32 fs_version) {
             /* Get monitor configuration. */
             auto &storage_ctx = *secmon::MemoryRegionPhysicalDramMonitorConfiguration.GetPointer<secmon::SecureMonitorStorageConfiguration>();
             std::memset(std::addressof(storage_ctx), 0, sizeof(storage_ctx));
@@ -513,10 +583,10 @@ namespace ams::nxboot {
             /* Set the fs version. */
             storage_ctx.emummc_cfg.base_cfg.fs_version = fs_version;
 
-            /* Parse fields from exosphere.ini */
-            {
+            /* Parse fields from exosphere.ini, both of them (see ExosphereIniPaths). */
+            for (const char *ini_path : ExosphereIniPaths) {
                 IniSectionList sections;
-                if (ParseIniSafe(sections, "sdmc:/exosphere.ini")) {
+                if (ParseIniSafe(sections, ini_path)) {
                     for (const auto &section : sections) {
                         /* We only care about the [exosphere] section. */
                         if (std::strcmp(section.name, "exosphere")) {
@@ -588,6 +658,14 @@ namespace ams::nxboot {
                                 if (entry.value[0] == '1') {
                                     storage_ctx.log_flags |= uart::Flag_Inverted;
                                 }
+                            } else if (std::strcmp(entry.key, "enable_hypervisor") == 0) {
+                                if (entry.value[0] == '1') {
+                                    storage_ctx.flags[0] |= secmon::SecureMonitorConfigurationFlag_EnableHypervisor;
+                                } else {
+                                    storage_ctx.flags[0] &= ~secmon::SecureMonitorConfigurationFlag_EnableHypervisor;
+                                }
+                            } else if (std::strcmp(entry.key, "hypervisor_screen_log") == 0) {
+                                g_keep_display_on = entry.value[0] == '1';
                             }
                         }
                     }
@@ -686,6 +764,15 @@ namespace ams::nxboot {
             /* Setup the CPU to boot exosphere. */
             SetupCpu(reinterpret_cast<uintptr_t>(exosphere_dst));
 
+            /* The hypervisor (and its other guests, if any) needs memory no device can reach, which exosphere protects: */
+            /* all of what's set aside but the hypervisor's DMA window, at its end. */
+            if ((storage_ctx.flags[0] & secmon::SecureMonitorConfigurationFlag_EnableHypervisor) != 0) {
+                u64 address, size, protected_size;
+                GetHypervisorMemoryReservation(std::addressof(address), std::addressof(size), std::addressof(protected_size));
+                storage_ctx.hypervisor_memory_address_128kb = static_cast<u32>(address / 128_KB);
+                storage_ctx.hypervisor_memory_size_128kb    = static_cast<u32>(protected_size / 128_KB);
+            }
+
             /* Initialize bootloader parameters. */
             InitializeSecureMonitorMailbox();
 
@@ -694,6 +781,8 @@ namespace ams::nxboot {
 
             /* Ensure that the CPU will see consistent data. */
             hw::FlushEntireDataCache();
+
+            return (storage_ctx.flags[0] & secmon::SecureMonitorConfigurationFlag_EnableHypervisor) != 0;
         }
 
         bool IsNogcEnabled(ams::TargetFirmware target_firmware) {
@@ -735,6 +824,155 @@ namespace ams::nxboot {
             return false;
         }
 
+        /* As thermosphere's hvisor_hot_swap_image.hpp, which has the details: keep them in sync. */
+        struct HotSwapImageHeader {
+            static constexpr u32 Magic = util::FourCC<'H','S','W','0'>::Code;
+            static constexpr size_t HeaderSize = 0x1000;
+
+            u32 magic;
+            u32 payload_size;
+            u32 payload_crc32;
+            u32 target_firmware;
+            u32 is_emummc;
+            u32 reserved0;
+            u64 swap_nonce;
+            u32 booted_swap_sector;
+            u32 booted_swap_sectors;
+            u32 other_swap_sector;
+            u32 other_swap_sectors;
+            u8 reserved[0x100 - 0x30];
+            secmon::EmummcConfiguration emummc_cfg;
+        };
+        static_assert(sizeof(secmon::EmummcConfiguration) == 0x110);
+        static_assert(AMS_OFFSETOF(HotSwapImageHeader, swap_nonce) == 0x18);
+        static_assert(AMS_OFFSETOF(HotSwapImageHeader, other_swap_sectors) == 0x2C);
+        static_assert(AMS_OFFSETOF(HotSwapImageHeader, emummc_cfg) == 0x100);
+        static_assert(sizeof(HotSwapImageHeader) <= HotSwapImageHeader::HeaderSize);
+
+        /* The swap files, where the hypervisor keeps an instance's RAM while the other runs: written as raw sectors */
+        /* only, so contiguous, and made anew on every boot (their contents only matter until the next one). The */
+        /* first sector is this header; the first MB is the files' own, the RAM image follows. */
+        struct SwapFileHeader {
+            static constexpr u32 Magic = util::FourCC<'H','S','W','F'>::Code;
+
+            u32 magic;
+            u32 role;           /* 0: the booted instance's, 1: the other's */
+            u64 nonce;          /* as the image header's swap_nonce: this boot's */
+            u32 sector_count;   /* the whole file */
+        };
+        constexpr const char SwapDirectory[] = "sdmc:/atmosphere/thermosphere/swap";
+        constexpr const char *SwapPaths[2] = { "sdmc:/atmosphere/thermosphere/swap/booted.swap", "sdmc:/atmosphere/thermosphere/swap/other.swap" };
+        constexpr size_t SwapHeaderAreaSize = 1_MB;
+        constexpr size_t SdSectorSize = 0x200;
+
+        /* Made, or left out (0 sectors: no swap file) if the card can't hold it, contiguous. */
+        void CreateSwapFile(u32 *out_sector, u32 *out_sectors, u32 role, u64 nonce, s64 size) {
+            *out_sector  = 0;
+            *out_sectors = 0;
+            const char * const path = SwapPaths[role];
+
+            static_cast<void>(fs::DeleteFile(path));
+            if (R_FAILED(fs::CreateFile(path, size))) {
+                return;
+            }
+
+            fs::FileHandle file;
+            if (R_FAILED(fs::OpenFile(std::addressof(file), path, fs::OpenMode_ReadWrite))) {
+                return;
+            }
+            ON_SCOPE_EXIT { fs::CloseFile(file); };
+
+            u32 sector;
+            if (R_FAILED(fs::GetContiguousFileStartSector(std::addressof(sector), file))) {
+                return;
+            }
+
+            alignas(0x40) u8 header_sector[SdSectorSize] = {};
+            auto * const header = reinterpret_cast<SwapFileHeader *>(header_sector);
+            header->magic        = SwapFileHeader::Magic;
+            header->role         = role;
+            header->nonce        = nonce;
+            header->sector_count = static_cast<u32>(size / SdSectorSize);
+            if (R_FAILED(fs::WriteFile(file, 0, header_sector, sizeof(header_sector), fs::WriteOption::Flush))) {
+                return;
+            }
+
+            *out_sector  = sector;
+            *out_sectors = header->sector_count;
+        }
+
+        void CreateSwapFiles(HotSwapImageHeader *header) {
+            /* This boot's: the RTC's seconds and a microsecond count, enough to tell files from another boot apart */
+            header->swap_nonce = (static_cast<u64>(reg::Read(secmon::MemoryRegionPhysicalDeviceRtcPmc.GetAddress() + 0x08)) << 32) ^ util::GetMicroSeconds();
+
+            /* DRAM, in MB (MC_EMEM_CFG), all of which the RAM image could cover; after the header area */
+            const s64 size = SwapHeaderAreaSize + (static_cast<s64>(reg::Read(MC + MC_EMEM_CFG) & 0x3FFF) << 20);
+
+            static_cast<void>(fs::CreateDirectory(SwapDirectory));
+            CreateSwapFile(std::addressof(header->booted_swap_sector), std::addressof(header->booted_swap_sectors), 0, header->swap_nonce, size);
+            CreateSwapFile(std::addressof(header->other_swap_sector), std::addressof(header->other_swap_sectors), 1, header->swap_nonce, size);
+        }
+
+        /* CRC-32 (IEEE 802.3), for the hypervisor to check the image it gets. */
+        u32 CalculateCrc32(const void *data, size_t size) {
+            static constinit u32 s_table[0x100] = {};
+            if (s_table[1] == 0) {
+                for (u32 i = 0; i < util::size(s_table); ++i) {
+                    u32 c = i;
+                    for (int bit = 0; bit < 8; ++bit) {
+                        c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                    }
+                    s_table[i] = c;
+                }
+            }
+
+            const u8 *bytes = static_cast<const u8 *>(data);
+            u32 crc = 0xFFFFFFFFu;
+            for (size_t i = 0; i < size; ++i) {
+                crc = s_table[(crc ^ bytes[i]) & 0xFF] ^ (crc >> 8);
+            }
+            return ~crc;
+        }
+
+        /* The other Horizon instance's kernel and initial processes, built as we would to boot it, for the */
+        /* hypervisor (SetHotSwapImageAddress tells it where, once our package2 is built). Uses the security engine: */
+        /* before the CPU starts. Leaves the other instance's storage current. */
+        void BuildHotSwapImage(fuse::SocType soc_type, ams::TargetFirmware boot_target_firmware, bool nogc_enabled) {
+            /* The other instance's storage. */
+            InitializeEmummc(g_hot_swap_is_emummc, g_hot_swap_emummc_cfg);
+
+            /* Exosphere, configured for the instance we boot, has to serve both: same firmware. */
+            const auto target_firmware = GetApproximateTargetFirmware(LoadPackage1(soc_type));
+            if (target_firmware != boot_target_firmware) {
+                ShowFatalError("Hot swap: the other Horizon instance runs another firmware than this one!\n");
+            }
+
+            /* Its initial processes. A replacement for FS (sdmc:/atmosphere/kips) only goes to a sysMMC instance: */
+            /* an emuMMC instance needs the console's own FS, for emummc to go into. */
+            const u8 * const package2 = LoadPackage2();
+            ResetStratosphereConfiguration();
+            const u32 fs_version = ConfigureStratosphere(package2, target_firmware, g_hot_swap_is_emummc, nogc_enabled, !g_hot_swap_is_emummc);
+            g_hot_swap_emummc_cfg.base_cfg.fs_version = fs_version;
+
+            /* The image. */
+            auto * const header = reinterpret_cast<HotSwapImageHeader *>(HotSwapImageStagingAddress);
+            u8 * const payload  = reinterpret_cast<u8 *>(HotSwapImageStagingAddress + HotSwapImageHeader::HeaderSize);
+            const u32 payload_size = ComposeKernelPayload(payload, target_firmware, g_hot_swap_is_emummc);
+            if (HotSwapImageHeader::HeaderSize + payload_size > GetHotSwapAreaSize()) {
+                ShowFatalError("Hot swap: the other Horizon instance's image is too big (0x%08" PRIx32 ")!\n", payload_size);
+            }
+
+            std::memset(header, 0, HotSwapImageHeader::HeaderSize);
+            header->magic           = HotSwapImageHeader::Magic;
+            header->payload_size    = payload_size;
+            header->payload_crc32   = CalculateCrc32(payload, payload_size);
+            header->target_firmware = static_cast<u32>(target_firmware);
+            header->is_emummc       = g_hot_swap_is_emummc ? 1 : 0;
+            header->emummc_cfg      = g_hot_swap_emummc_cfg;
+            CreateSwapFiles(header);
+            hw::FlushDataCache(header, HotSwapImageHeader::HeaderSize + payload_size);
+        }
+
     }
 
     void SetupAndStartHorizon() {
@@ -746,6 +984,9 @@ namespace ams::nxboot {
 
         /* Determine whether we're using emummc. */
         const bool emummc_enabled = ConfigureEmummc();
+
+        /* And whether there's another Horizon instance to hot swap with. */
+        ConfigureHotSwap(emummc_enabled);
 
         /* Initialize emummc. */
         /* NOTE: SYSTEM:/ accessible past this point. */
@@ -766,20 +1007,37 @@ namespace ams::nxboot {
         /* Decide whether to use nogc patches. */
         const bool nogc_enabled = IsNogcEnabled(target_firmware);
 
+        /* The other Horizon instance's image (hot swap), for the hypervisor. It needs the security engine, which is */
+        /* ours alone until the CPU starts (exosphere uses it from then on): build it now. It leaves the other */
+        /* instance's storage current, and its own KIP configuration, which is reset for ours below. */
+        if (g_hot_swap_configured) {
+            BuildHotSwapImage(soc_type, target_firmware, nogc_enabled);
+        }
+
         /* Decide what KIPs/patches we're loading. */
-        const auto fs_version = ConfigureStratosphere(package2, target_firmware, emummc_enabled, nogc_enabled);
+        ResetStratosphereConfiguration();
+        const auto fs_version = ConfigureStratosphere(package2, target_firmware, emummc_enabled, nogc_enabled, true);
 
         /* Setup exosphere. */
-        ConfigureExosphere(soc_type, target_firmware, emummc_enabled, fs_version);
+        const bool hypervisor_enabled = ConfigureExosphere(soc_type, target_firmware, emummc_enabled, fs_version);
 
         /* Start CPU. */
         StartCpu();
 
         /* Build modified package2. */
-        RebuildPackage2(target_firmware, emummc_enabled);
+        RebuildPackage2(target_firmware, emummc_enabled, hypervisor_enabled);
+
+        /* And tell the hypervisor in it where the other instance's image is. */
+        if (g_hot_swap_configured && hypervisor_enabled) {
+            SetHotSwapImageAddress(HotSwapImageStagingAddress);
+        }
 
         /* Wait for confirmation that exosphere is ready. */
         WaitSecureMonitorState(pkg1::SecureMonitorState_Initialized);
+    }
+
+    bool ShouldKeepDisplayOn() {
+        return g_keep_display_on;
     }
 
 }

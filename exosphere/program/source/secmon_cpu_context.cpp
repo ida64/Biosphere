@@ -123,6 +123,35 @@ namespace ams::secmon {
         out->x0 = x0;
     }
 
+    u64 PrepareLowerExceptionLevel() {
+        /* DAIF masked, AArch64, using the exception level's own stack pointer. */
+        constexpr u64 SpsrEl1h = 0x3C5;
+        constexpr u64 SpsrEl2h = 0x3C9;
+
+        /* Without a hypervisor, the kernel is what we're returning to. */
+        if (!GetSecmonConfiguration().IsHypervisorEnabled()) {
+            return SpsrEl1h;
+        }
+
+        /* Every entrypoint we get belongs to the hypervisor, which also gets to handle hypervisor calls, */
+        /* and external aborts: they are only fatal here. */
+        util::BitPack32 scr;
+        HW_CPU_GET_SCR_EL3(scr);
+        scr.Set<hw::ScrEl3::Hce>(1);
+        scr.Set<hw::ScrEl3::Ea>(0);
+        HW_CPU_SET_SCR_EL3(scr);
+
+        /* The debug registers and performance monitors are the hypervisor's to manage, without trapping */
+        /* to us (which we wouldn't handle): clear MDCR_EL3.TPM, TDA and TDOSA, whose reset values are unknown. */
+        u64 mdcr;
+        HW_CPU_GET_SYSREG(mdcr_el3, mdcr);
+        mdcr &= ~((UINT64_C(1) << 6) | (UINT64_C(1) << 9) | (UINT64_C(1) << 10));
+        HW_CPU_SET_SYSREG(mdcr_el3, mdcr);
+        hw::InstructionSynchronizationBarrier();
+
+        return SpsrEl2h;
+    }
+
     void SaveDebugRegisters() {
         auto &ctx = g_core_contexts[hw::GetCurrentCoreId()];
 

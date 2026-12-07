@@ -20,4 +20,6 @@ namespace ams::nxboot {
 
     void SetupAndStartHorizon();
 
+    bool ShouldKeepDisplayOn();
+
 }

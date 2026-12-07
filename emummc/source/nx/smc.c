@@ -215,3 +215,27 @@ u64 smcGenerateRandomU64(void)
 
     return random;
 }
+
+void smcHotSwapFsSleep(u64 reason)
+{
+    SecmonArgs args = {0};
+    args.X[0] = 0xC6000010; /* thermosphere HotSwapFsSleep */
+    args.X[1] = reason;     /* 0: SD caches discarded and card powered down */
+    svcCallSecureMonitor(&args);
+}
+
+void smcHotSwapFsWake(u64 result)
+{
+    SecmonArgs args = {0};
+    args.X[0] = 0xC6000011; /* thermosphere HotSwapFsWake */
+    args.X[1] = result;     /* 0: card re-activated, same card and volumes */
+    svcCallSecureMonitor(&args);
+}
+
+void smcHotSwapLog(const char text[48])
+{
+    SecmonArgs args = {0};
+    args.X[0] = 0xC6000012; /* thermosphere HotSwapLog */
+    memcpy(&args.X[1], text, 48); /* x1 to x6: NUL-padded text */
+    svcCallSecureMonitor(&args);
+}

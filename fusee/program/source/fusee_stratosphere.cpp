@@ -852,7 +852,12 @@ namespace ams::nxboot {
 
     }
 
-    u32 ConfigureStratosphere(const u8 *nn_package2, ams::TargetFirmware target_firmware, bool emummc_enabled, bool nogc_enabled) {
+    void ResetStratosphereConfiguration() {
+        g_initial_process_meta        = {};
+        g_initial_process_binary_size = 0;
+    }
+
+    u32 ConfigureStratosphere(const u8 *nn_package2, ams::TargetFirmware target_firmware, bool emummc_enabled, bool nogc_enabled, bool allow_fs_replacement) {
         /* Load KIPs off the SD card. */
         {
             /* Create kip dir path. */
@@ -887,8 +892,10 @@ namespace ams::nxboot {
                     /* Read the kip. */
                     s64 file_size;
                     if (InitialProcessHeader *kip = static_cast<InitialProcessHeader *>(ReadFile(std::addressof(file_size), kip_path, alignof(InitialProcessHeader))); kip != nullptr) {
-                        /* If the kip is valid, add it. */
-                        if (kip->magic == InitialProcessHeader::Magic && file_size == GetInitialProcessSize(kip)) {
+                        /* If the kip is valid, add it. A replacement for FS isn't, where we were told not to take one. */
+                        if (kip->magic == InitialProcessHeader::Magic && file_size == GetInitialProcessSize(kip) &&
+                            (allow_fs_replacement || kip->program_id != FsProgramId))
+                        {
                             AddInitialProcess(kip);
                         }
                     }
@@ -964,26 +971,161 @@ namespace ams::nxboot {
         return static_cast<u32>(fs_version);
     }
 
-    void RebuildPackage2(ams::TargetFirmware target_firmware, bool emummc_enabled) {
+    namespace {
+
+        /* thermosphere's image starts with two branches (coldboot and warmboot entrypoints), then what the */
+        /* loader and it tell each other: see thermosphere's hvisor_boot_info.hpp. */
+        constexpr u32 HypervisorBootInfoOffset = 8;
+        struct HypervisorBootInfo {
+            u64 kernel_entrypoint;
+            u64 load_address;
+            u64 reserved_memory_address;
+            u64 reserved_memory_size;
+            u64 guest_image_address;
+            u64 guest_image_size;
+            u64 required_memory_size;
+            u64 num_guests;
+            u64 secondary_guest_memory_size;
+            u64 dma_window_size;
+            u64 alternate_area_size;
+            u64 alternate_image_address;
+        };
+        static_assert(sizeof(HypervisorBootInfo) == 0x60);
+
+        const u8 *LoadHypervisor(s64 *out_size) {
+            const auto &external_package = GetExternalPackage();
+            constexpr size_t SizeMax = sizeof(external_package.thermosphere);
+
+            const u8 *image;
+            if (void *sd_thermo = ReadFile(out_size, "sdmc:/atmosphere/thermosphere/thermosphere.bin"); sd_thermo != nullptr) {
+                if (*out_size > static_cast<s64>(SizeMax)) {
+                    ShowFatalError("thermosphere is too big! (0x%08" PRIx32 ")\n", static_cast<u32>(*out_size));
+                }
+                image = static_cast<const u8 *>(sd_thermo);
+            } else {
+                *out_size = external_package.header.thermosphere_size;
+                if (*out_size > static_cast<s64>(SizeMax)) {
+                    ShowFatalError("Invalid embedded thermosphere!\n");
+                }
+                image = external_package.thermosphere;
+            }
+
+            if (*out_size < static_cast<s64>(HypervisorBootInfoOffset + sizeof(HypervisorBootInfo))) {
+                ShowFatalError("The hypervisor is enabled, but thermosphere is missing!\n");
+            }
+            return image;
+        }
+
+        /* Room for the other Horizon instance's kernel and initial processes, with hot swap (see fusee_setup_horizon.cpp) */
+        constexpr u64 HotSwapAreaSize = 16_MB;
+        constinit bool g_hot_swap_enabled = false;
+
+        /* The hypervisor's boot information, in the package2 we built (see RebuildPackage2) */
+        constinit u8 *g_hypervisor_boot_info = nullptr;
+
+        /* The hypervisor needs memory we set aside for it (requiredMemorySize) and its other guests, at the top of */
+        /* DRAM. A hypervisor which runs from fixed addresses and has no other guest needs none. Layout: the */
+        /* hypervisor, the secondary guests' RAM, the other Horizon instance's area, then the DMA window, the one */
+        /* part devices may reach (see thermosphere's hvisor_boot_info.hpp). */
+        void ComputeHypervisorMemoryReservation(HypervisorBootInfo *boot_info) {
+            if (boot_info->required_memory_size == 0 && boot_info->num_guests <= 1) {
+                return;
+            }
+
+            boot_info->alternate_area_size = g_hot_swap_enabled ? HotSwapAreaSize : 0;
+
+            const u64 dram_size = static_cast<u64>(reg::Read(secmon::MemoryRegionPhysicalDeviceMemoryController.GetAddress() + MC_EMEM_CFG) & 0x3FFF) << 20;
+            const u64 dram_end  = secmon::MemoryRegionDram.GetAddress() + dram_size;
+            const u64 needed    = boot_info->required_memory_size + (boot_info->num_guests - 1) * boot_info->secondary_guest_memory_size +
+                                  boot_info->alternate_area_size + boot_info->dma_window_size;
+            const u64 reserved_size    = util::AlignUp(needed, 2_MB);
+            const u64 reserved_address = dram_end - reserved_size;
+            if (reserved_size >= dram_size || (reserved_address & ~(1_GB - 1)) != ((dram_end - 1) & ~(1_GB - 1)) ||
+                !util::IsAligned(boot_info->dma_window_size, 2_MB) || boot_info->dma_window_size >= reserved_size)
+            {
+                ShowFatalError("Can't set aside 0x%" PRIx64 " bytes for the hypervisor!\n", reserved_size);
+            }
+
+            boot_info->reserved_memory_address = reserved_address;
+            boot_info->reserved_memory_size    = reserved_size;
+            boot_info->load_address            = boot_info->required_memory_size != 0 ? reserved_address : 0;
+        }
+
+        /* What the first secondary guest runs (see thermosphere's hvisor_guest_image.hpp), left in DRAM nothing uses */
+        /* until the kernel runs: before that, the hypervisor moves it to the guest's memory, out of our reach. */
+        void LoadSecondaryGuestImage(HypervisorBootInfo *boot_info) {
+            constexpr const char GuestImagePath[] = "sdmc:/atmosphere/thermosphere/guest1.bin";
+            constexpr uintptr_t GuestImageStagingAddress = 0xF0000000;
+
+            fs::FileHandle file;
+            if (R_FAILED(fs::OpenFile(std::addressof(file), GuestImagePath, fs::OpenMode_Read))) {
+                return;
+            }
+            ON_SCOPE_EXIT { fs::CloseFile(file); };
+
+            Result result;
+            s64 size;
+            if (R_FAILED((result = fs::GetFileSize(std::addressof(size), file)))) {
+                ShowFatalError("Failed to get size (0x%08" PRIx32 ") of %s!\n", result.GetValue(), GuestImagePath);
+            }
+            if (size == 0 || static_cast<u64>(size) > boot_info->secondary_guest_memory_size) {
+                ShowFatalError("%s is too big (0x%" PRIx64 " bytes)!\n", GuestImagePath, static_cast<u64>(size));
+            }
+
+            void * const staging = reinterpret_cast<void *>(GuestImageStagingAddress);
+            if (R_FAILED((result = fs::ReadFile(file, 0, staging, size)))) {
+                ShowFatalError("Failed to read (0x%08" PRIx32 ") %s!\n", result.GetValue(), GuestImagePath);
+            }
+            hw::FlushDataCache(staging, size);
+
+            boot_info->guest_image_address = GuestImageStagingAddress;
+            boot_info->guest_image_size    = size;
+        }
+
+    }
+
+    void GetHypervisorMemoryReservation(u64 *out_address, u64 *out_size, u64 *out_protected_size) {
+        s64 image_size;
+        const u8 *image = LoadHypervisor(std::addressof(image_size));
+
+        HypervisorBootInfo boot_info;
+        std::memcpy(std::addressof(boot_info), image + HypervisorBootInfoOffset, sizeof(boot_info));
+        ComputeHypervisorMemoryReservation(std::addressof(boot_info));
+
+        *out_address        = boot_info.reserved_memory_address;
+        *out_size           = boot_info.reserved_memory_size;
+        *out_protected_size = boot_info.reserved_memory_size != 0 ? boot_info.reserved_memory_size - boot_info.dma_window_size : 0;
+    }
+
+    void EnableHotSwapArea() {
+        g_hot_swap_enabled = true;
+    }
+
+    void SetHotSwapImageAddress(u64 address) {
+        if (g_hypervisor_boot_info == nullptr) {
+            ShowFatalError("Hot swap needs the hypervisor!\n");
+        }
+
+        /* The hypervisor's image in package2 isn't encrypted (see RebuildPackage2): patch it in place. */
+        HypervisorBootInfo boot_info;
+        std::memcpy(std::addressof(boot_info), g_hypervisor_boot_info, sizeof(boot_info));
+        if (boot_info.alternate_area_size == 0) {
+            ShowFatalError("No room was set aside for hot swap!\n");
+        }
+        boot_info.alternate_image_address = address;
+        std::memcpy(g_hypervisor_boot_info, std::addressof(boot_info), sizeof(boot_info));
+    }
+
+    u64 GetHotSwapAreaSize() {
+        return HotSwapAreaSize;
+    }
+
+    /* Where exosphere puts the kernel payload (mesosphere then the INI1), from the start of DRAM. */
+    constexpr u32 KernelPayloadBase = 0x60000;
+
+    u32 ComposeKernelPayload(u8 *payload_data, ams::TargetFirmware target_firmware, bool emummc_enabled) {
         /* Get the external package. */
         const auto &external_package = GetExternalPackage();
-
-        /* Clear package2 header. */
-        auto *package2 = secmon::MemoryRegionDramPackage2.GetPointer<pkg2::Package2Header>();
-        std::memset(package2, 0, sizeof(*package2));
-
-        /* Get payload data pointer. */
-        u8 * const payload_data = reinterpret_cast<u8 *>(package2 + 1);
-
-        /* Useful values. */
-        constexpr u32 KernelPayloadBase = 0x60000;
-
-        /* Set fields. */
-        package2->meta.key_generation = pkg1::KeyGeneration_Current;
-        std::memcpy(package2->meta.magic, pkg2::Package2Meta::Magic::String, sizeof(package2->meta.magic));
-        package2->meta.entrypoint         = KernelPayloadBase;
-        package2->meta.bootloader_version = pkg2::CurrentBootloaderVersion;
-        package2->meta.package2_version   = pkg2::MinimumValidDataVersion;
 
         /* Load mesosphere. */
         s64 meso_size;
@@ -1185,13 +1327,85 @@ namespace ams::nxboot {
             ShowFatalError("INI is too big! (0x%08" PRIx32 ")\n", ini->size);
         }
 
-        /* Set the payload size/offset. */
-        package2->meta.payload_offsets[0] = KernelPayloadBase;
-        package2->meta.payload_sizes[0]   = util::AlignUp(meso_size + ini->size, 0x10);
+        /* The payload's size, as package2 wants it. */
+        return util::AlignUp(meso_size + ini->size, 0x10);
+    }
 
+    void RebuildPackage2(ams::TargetFirmware target_firmware, bool emummc_enabled, bool hypervisor_enabled) {
+        /* Get the external package. */
+        const auto &external_package = GetExternalPackage();
+
+        /* Clear package2 header. */
+        auto *package2 = secmon::MemoryRegionDramPackage2.GetPointer<pkg2::Package2Header>();
+        std::memset(package2, 0, sizeof(*package2));
+
+        /* Get payload data pointer. */
+        u8 * const payload_data = reinterpret_cast<u8 *>(package2 + 1);
+
+        /* Set fields. */
+        package2->meta.key_generation = pkg1::KeyGeneration_Current;
+        std::memcpy(package2->meta.magic, pkg2::Package2Meta::Magic::String, sizeof(package2->meta.magic));
+        package2->meta.entrypoint         = KernelPayloadBase;
+        package2->meta.bootloader_version = pkg2::CurrentBootloaderVersion;
+        package2->meta.package2_version   = pkg2::MinimumValidDataVersion;
+
+        /* The kernel and the initial processes. */
+        package2->meta.payload_offsets[0] = KernelPayloadBase;
+        package2->meta.payload_sizes[0]   = ComposeKernelPayload(payload_data, target_firmware, emummc_enabled);
+
+        /* Add the hypervisor, if we should. */
+        if (hypervisor_enabled) {
+            /* The hypervisor goes where the kernel doesn't: at the very start of DRAM, which is its to use until it */
+            /* moves to the memory set aside for it (it always does, on coldboot: see its hvisor_boot_info.hpp): */
+            /*  - exosphere's configuration at 0x8000F000 is only read before the payloads are loaded; */
+            /*  - 0x80010000 onwards is only used on the way to deep sleep, by when we've moved; */
+            /*  - but the warmboot firmware is put at 0x8001E000 before the payloads are loaded: we end before it. */
+            constexpr u32 HypervisorPayloadBase    = 0;
+            constexpr u32 HypervisorPayloadSizeMax = sizeof(external_package.thermosphere);
+            static_assert(secmon::MemoryRegionDramPackage2Payloads.GetAddress() + HypervisorPayloadBase + HypervisorPayloadSizeMax <= secmon::MemoryRegionPhysicalDramSecureDataStoreWarmbootFirmware.GetAddress());
+
+            /* Payloads follow one another. */
+            u8 * const hypervisor_data = payload_data + package2->meta.payload_sizes[0];
+
+            /* Load thermosphere. */
+            s64 thermo_size;
+            std::memcpy(hypervisor_data, LoadHypervisor(std::addressof(thermo_size)), thermo_size);
+
+            /* Tell it where the kernel is. */
+            HypervisorBootInfo boot_info;
+            std::memcpy(std::addressof(boot_info), hypervisor_data + HypervisorBootInfoOffset, sizeof(boot_info));
+            boot_info.kernel_entrypoint = secmon::MemoryRegionDramPackage2Payloads.GetAddress() + KernelPayloadBase;
+
+            /* Pad it to the payload alignment. */
+            const u32 thermo_payload_size = util::AlignUp(static_cast<u32>(thermo_size), 0x10);
+            std::memset(hypervisor_data + thermo_size, 0, thermo_payload_size - thermo_size);
+
+            /* The same memory as the one we told exosphere about (see GetHypervisorMemoryReservation). */
+            ComputeHypervisorMemoryReservation(std::addressof(boot_info));
+
+            if (boot_info.reserved_memory_size != 0 && boot_info.num_guests > 1) {
+                LoadSecondaryGuestImage(std::addressof(boot_info));
+            }
+
+            std::memcpy(hypervisor_data + HypervisorBootInfoOffset, std::addressof(boot_info), sizeof(boot_info));
+            g_hypervisor_boot_info = hypervisor_data + HypervisorBootInfoOffset;
+
+            /* Set the payload size/offset, and have exosphere enter it rather than the kernel. */
+            package2->meta.payload_offsets[1] = HypervisorPayloadBase;
+            package2->meta.payload_sizes[1]   = thermo_payload_size;
+            package2->meta.entrypoint         = HypervisorPayloadBase;
+
+            /* Exosphere refuses payloads which overlap, and to it, an unused payload (no size) left at offset 0 */
+            /* overlaps with one which starts there. Move the unused one past the others. */
+            package2->meta.payload_offsets[2] = package2->meta.payload_offsets[0] + package2->meta.payload_sizes[0];
+            package2->meta.payload_sizes[2]   = 0;
+        }
 
         /* Set total size. */
-        package2->meta.package2_size = sizeof(*package2) + package2->meta.payload_sizes[0];
+        package2->meta.package2_size = sizeof(*package2) + package2->meta.payload_sizes[0] + package2->meta.payload_sizes[1] + package2->meta.payload_sizes[2];
+        if (package2->meta.package2_size > pkg2::Package2SizeMax) {
+            ShowFatalError("package2 is too big! (0x%08" PRIx32 ")\n", package2->meta.package2_size);
+        }
     }
 
 }

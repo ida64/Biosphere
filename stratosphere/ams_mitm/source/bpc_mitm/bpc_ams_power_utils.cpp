@@ -148,7 +148,7 @@ namespace ams::mitm::bpc {
 
         /* Open payload file. */
         FsFile payload_file;
-        R_TRY(fs::OpenAtmosphereSdFile(std::addressof(payload_file), "/reboot_payload.bin", ams::fs::OpenMode_Read));
+        R_TRY(fs::OpenAtmosphereSdFile(std::addressof(payload_file), "/thermosphere/reboot_payload.bin", ams::fs::OpenMode_Read));
         ON_SCOPE_EXIT { fsFileClose(std::addressof(payload_file)); };
 
         /* Read payload file. Discard result. */

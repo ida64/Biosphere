@@ -174,6 +174,22 @@ namespace ams::sdmmc::impl {
                 ClockResetController::Finalize(this->GetClockResetModule());
             }
 
+            #if defined(ATMOSPHERE_IS_THERMOSPHERE)
+            /* Takes over a controller another driver put to sleep (PutToSleep), with what that driver had set up then: */
+            /* Awaken then brings it back the way that driver's would. The card's power is left alone (no power controller). */
+            void InitializeAsleep(BusPower bus_power, BusWidth bus_width, SpeedMode speed_mode, u8 tap_value, bool power_saving_enable) {
+                SdmmcController::Initialize();
+
+                m_is_shutdown                        = false;
+                m_is_awake                           = false;
+                m_bus_power_before_sleep             = bus_power;
+                m_bus_width_before_sleep             = bus_width;
+                m_speed_mode_before_sleep            = speed_mode;
+                m_tap_value_before_sleep             = tap_value;
+                m_is_powersaving_enable_before_sleep = power_saving_enable;
+            }
+            #endif
+
             virtual Result Startup(BusPower bus_power, BusWidth bus_width, SpeedMode speed_mode, bool power_saving_enable) override;
             virtual void Shutdown() override;
             virtual void PutToSleep() override;

@@ -51,6 +51,11 @@ void sdmmc_finalize(void);
 int sdmmc_nand_get_active_partition_index();
 sdmmc_accessor_t *sdmmc_accessor_get(int mmc_id);
 
+// Hot swap (hotswap/hotswap.c), emuMMC instance
+uint64_t sdmmc_hotswap_sleep(bool fs_device_active);
+void sdmmc_hotswap_wake_power_off(void);
+bool sdmmc_hotswap_wake(bool fs_device_active);
+
 void mutex_lock_handler(int mmc_id);
 void mutex_unlock_handler(int mmc_id);
 

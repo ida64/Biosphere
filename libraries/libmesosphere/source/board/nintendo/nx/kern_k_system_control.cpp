@@ -68,6 +68,25 @@ namespace ams::kern::board::nintendo::nx {
             }
         }
 
+        /* Under thermosphere, memory at the top of DRAM is set aside for the hypervisor (and its other guests, if */
+        /* any): it isn't ours. Without thermosphere, the secure monitor rejects the request. */
+        size_t GetHypervisorReservedMemorySizeForInit() {
+            u64 value = 0;
+            return smc::init::TryGetConfig(std::addressof(value), 1, smc::ConfigItem::ThermosphereReservedMemorySize) ? value : 0;
+        }
+
+        size_t GetNominalIntendedMemorySizeForInit() {
+            switch (GetKernelConfigurationForInit().Get<smc::KernelConfiguration::MemorySize>()) {
+                case smc::MemorySize_4GB:
+                default: /* All invalid modes should go to 4GB. */
+                    return 4_GB;
+                case smc::MemorySize_6GB:
+                    return 6_GB;
+                case smc::MemorySize_8GB:
+                    return 8_GB;
+            }
+        }
+
         ALWAYS_INLINE u64 GenerateRandomU64ForInit() {
             u64 value;
             smc::init::GenerateRandomBytes(std::addressof(value), sizeof(value));
@@ -291,19 +310,12 @@ namespace ams::kern::board::nintendo::nx {
         constexpr u32 MemoryControllerConfigurationRegister = 0x70019050;
         u32 config_value;
         smc::init::ReadWriteRegister(std::addressof(config_value), MemoryControllerConfigurationRegister, 0, 0);
-        return static_cast<size_t>(config_value & 0x3FFF) << 20;
+        return (static_cast<size_t>(config_value & 0x3FFF) << 20) - GetHypervisorReservedMemorySizeForInit();
     }
 
     size_t KSystemControl::Init::GetIntendedMemorySize() {
-        switch (GetKernelConfigurationForInit().Get<smc::KernelConfiguration::MemorySize>()) {
-            case smc::MemorySize_4GB:
-            default: /* All invalid modes should go to 4GB. */
-                return 4_GB;
-            case smc::MemorySize_6GB:
-                return 6_GB;
-            case smc::MemorySize_8GB:
-                return 8_GB;
-        }
+        /* NOTE: Atmosphere extension; what's set aside for the hypervisor comes off the top. */
+        return std::min(GetNominalIntendedMemorySizeForInit(), GetRealMemorySize());
     }
 
     bool KSystemControl::Init::ShouldIncreaseThreadResourceLimit() {
@@ -331,7 +343,8 @@ namespace ams::kern::board::nintendo::nx {
         }();
 
         /* Return (possibly) adjusted size. */
-        return base_pool_size;
+        /* NOTE: Atmosphere extension; memory set aside for a hypervisor is taken from the application pool. */
+        return base_pool_size - (GetNominalIntendedMemorySizeForInit() - GetIntendedMemorySize());
     }
 
     size_t KSystemControl::Init::GetAppletPoolSize() {

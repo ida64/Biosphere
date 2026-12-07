@@ -30,12 +30,44 @@ namespace ams::nxboot {
 
     namespace {
 
-        constexpr const char ExternalPackageFilePath[] = "sdmc:/atmosphere/package3";
+        /* The hypervisor build of Atmosphère lives in atmosphere/thermosphere/, next to a stock install it leaves */
+        /* alone: package3, stratosphere.romfs, reboot_payload.bin, thermosphere.bin, exosphere.ini overrides. */
+        constexpr const char ExternalPackageFilePath[] = "sdmc:/atmosphere/thermosphere/package3";
+        constexpr const char StratosphereRomfsFilePath[] = "sdmc:/atmosphere/thermosphere/stratosphere.romfs";
+
+        /* package3 and stratosphere.romfs can't be replaced while Horizon runs (ams.mitm holds them open). Their */
+        /* next version can be put next to them, as "<name>.next": we put it in place here, before anything opens */
+        /* them. The old one is kept as "<name>.prev". Interrupted half-way, it ends on the next boot. */
+        void ApplyStagedUpdate(const char *path) {
+            char next[0x80], prev[0x80];
+            util::SNPrintf(next, sizeof(next), "%s.next", path);
+            util::SNPrintf(prev, sizeof(prev), "%s.prev", path);
+
+            fs::DirectoryEntryType type;
+            bool archive;
+            if (R_FAILED(fs::GetEntryType(std::addressof(type), std::addressof(archive), next))) {
+                return;
+            }
+
+            static_cast<void>(fs::DeleteFile(prev));
+            if (R_SUCCEEDED(fs::GetEntryType(std::addressof(type), std::addressof(archive), path))) {
+                if (const Result result = fs::RenameFile(path, prev); R_FAILED(result)) {
+                    ShowFatalError("Failed to move %s aside: 0x%08" PRIx32 "!\n", path, result.GetValue());
+                }
+            }
+            if (const Result result = fs::RenameFile(next, path); R_FAILED(result)) {
+                ShowFatalError("Failed to put %s in place: 0x%08" PRIx32 "!\n", next, result.GetValue());
+            }
+        }
 
         constinit fs::FileHandle g_package_file;
 
         void OpenExternalPackage() {
             Result result;
+
+            /* Take in any update of it, and of stratosphere.romfs (which goes with it). */
+            ApplyStagedUpdate(ExternalPackageFilePath);
+            ApplyStagedUpdate(StratosphereRomfsFilePath);
 
             /* Open external package. */
             if (R_FAILED((result = fs::OpenFile(std::addressof(g_package_file), ExternalPackageFilePath, fs::OpenMode_Read)))) {
@@ -132,7 +164,9 @@ namespace ams::nxboot {
         RestoreSecureMonitorOverlay();
 
         /* Finalize display. */
-        FinalizeDisplay();
+        if (!ShouldKeepDisplayOn()) {
+            FinalizeDisplay();
+        }
 
         /* Finalize sd card. */
         FinalizeSdCard();

@@ -35,6 +35,8 @@ typedef enum {
     SplConfigItem_NeedsShutdown    = 65002,
     SplConfigItem_ExosphereVerHash = 65003,
     SplConfigItem_HasRcmBugPatch   = 65004,
+
+    SplConfigItem_ThermosphereHotSwap = 65103, /* Answered by thermosphere: bit 0 set when hot swap is on. */
 } SplConfigItem;
 
 typedef enum {
@@ -99,6 +101,11 @@ Result smcGetEmummcConfig(exo_emummc_mmc_t mmc_id, exo_emummc_config_t *out_cfg,
 
 Result smcGenerateRandomBytes(void *dst, u32 size);
 u64 smcGenerateRandomU64(void);
+
+/* Thermosphere hot swap calls (see hotswap/hotswap_codes.h). */
+void smcHotSwapFsSleep(u64 reason);
+void smcHotSwapFsWake(u64 result);
+void smcHotSwapLog(const char text[48]);
 
 #ifdef __cplusplus
 }

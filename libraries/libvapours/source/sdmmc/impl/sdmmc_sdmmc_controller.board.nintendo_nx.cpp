@@ -208,6 +208,11 @@ namespace ams::sdmmc::impl {
 
                 g_is_soc_mariko = spl::GetSocType() == spl::SocType_Mariko;
             }
+            #elif defined(ATMOSPHERE_IS_THERMOSPHERE)
+            {
+                /* thermosphere's Tegra platform is the T210 (Erista); the T210B01 (Mariko) isn't supported. */
+                g_is_soc_mariko = false;
+            }
             #else
                 #error "Unknown execution context for ams::sdmmc::impl::IsSocMariko"
             #endif

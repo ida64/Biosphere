@@ -18,9 +18,9 @@
 
 namespace ams::boot {
 
-    /* Power utilities. */
-    void RebootSystem();
-    void ShutdownSystem();
+    /* Power utilities. The caller's line goes to the hypervisor first, if any (see NotifyHypervisorOfPowerOff). */
+    void RebootSystem(unsigned line = __builtin_LINE(), const char *file = __builtin_FILE());
+    void ShutdownSystem(unsigned line = __builtin_LINE(), const char *file = __builtin_FILE());
 
     /* Atmosphere power utilities. */
     void SetInitialRebootPayload();

@@ -36,9 +36,9 @@ namespace ams::fs {
                 R_TRY(fs::MountSdCard("#strat-romfs-sd"));
                 auto sd_guard = SCOPE_GUARD { fs::Unmount("#strat-romfs-sd"); };
 
-                /* Open sd:/atmosphere/stratosphere.romfs. */
+                /* Open sd:/atmosphere/thermosphere/stratosphere.romfs (the hypervisor build's, see fusee). */
                 fs::FileHandle stratosphere_romfs_file;
-                R_TRY(fs::OpenFile(std::addressof(stratosphere_romfs_file), "#strat-romfs-sd:/atmosphere/stratosphere.romfs", fs::OpenMode_Read));
+                R_TRY(fs::OpenFile(std::addressof(stratosphere_romfs_file), "#strat-romfs-sd:/atmosphere/thermosphere/stratosphere.romfs", fs::OpenMode_Read));
 
                 /* Setup the storage. */
                 /* NOTE: This owns the file, and so on failure it will be closed appropriately. */

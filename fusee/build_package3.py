@@ -49,7 +49,7 @@ def write_kip_meta(f, kip, ofs):
     # Write hash
     f.write(hashlib.sha256(kip).digest())
 
-def write_header(f, all_kips, wb_size, tk_size, xf_size, ex_size, ms_size, fs_size, rb_size, git_revision, major, minor, micro, relstep, s_major, s_minor, s_micro, s_relstep):
+def write_header(f, all_kips, wb_size, tk_size, xf_size, ex_size, ms_size, fs_size, rb_size, th_size, git_revision, major, minor, micro, relstep, s_major, s_minor, s_micro, s_relstep):
     # Unpack kips
     emummc, kips = all_kips
     # Write magic as PK31 magic.
@@ -62,8 +62,10 @@ def write_header(f, all_kips, wb_size, tk_size, xf_size, ex_size, ms_size, fs_si
     f.write(pk('<I', ms_size))
     # Write num_kips
     f.write(pk('<I', len(KIP_NAMES)))
+    # Write thermosphere_size
+    f.write(pk('<I', th_size))
     # Write reserved1
-    f.write(b'\xCC' * 0xC)
+    f.write(b'\xCC' * 0x8)
     # Write legacy magic
     f.write(b'FSS0')
     # Write total size
@@ -163,13 +165,15 @@ def main(argc, argv):
     mariko_fatal = read_file(os.path.join(ams_dir, 'exosphere/mariko_fatal/%s/mariko_fatal.bin' % build_out_dir))
     rebootstub   = read_file(os.path.join(ams_dir, 'exosphere/program/rebootstub/%s/rebootstub.bin' % build_boot_out_dir))
     mesosphere   = read_file(os.path.join(ams_dir, 'mesosphere/%s/mesosphere.bin' % build_out_dir))
+    thermosphere = read_file(os.path.join(ams_dir, 'thermosphere/thermosphere.bin'))
+    assert len(thermosphere) <= 0x1E000
     all_kips     = get_kips(ams_dir, build_out_dir)
     tsec_keygen  = read_file(os.path.join(ams_dir, 'fusee/program/tsec_keygen/tsec_keygen.bin'))
     splash_bin   = read_file(os.path.join(ams_dir, 'img/splash.bin'))
     assert len(splash_bin) == 0x3C0000
     with open(os.path.join(ams_dir, 'fusee/%s/package3' % build_boot_out_dir), 'wb') as f:
         # Write header
-        write_header(f, all_kips, len(warmboot), len(tsec_keygen), len(mariko_fatal), len(exosphere), len(mesosphere), len(fusee_bin), len(rebootstub), revision, major, minor, micro, relstep, s_major, s_minor, s_micro, s_relstep)
+        write_header(f, all_kips, len(warmboot), len(tsec_keygen), len(mariko_fatal), len(exosphere), len(mesosphere), len(fusee_bin), len(rebootstub), len(thermosphere), revision, major, minor, micro, relstep, s_major, s_minor, s_micro, s_relstep)
         # Write warmboot
         f.write(pad(warmboot, 0x1800))
         # Write TSEC Keygen
@@ -192,8 +196,10 @@ def main(argc, argv):
         f.write(pad(fusee_bin, 0x20000))
         # Write rebootstub
         f.write(pad(rebootstub, 0x1000))
+        # Write thermosphere
+        f.write(pad(thermosphere, 0x1E000))
         # Pad to 8 MB
-        f.write(b'\xCC' * (0x800000 - 0x7E1000))
+        f.write(b'\xCC' * (0x800000 - 0x7FF000))
 
 
     return 0

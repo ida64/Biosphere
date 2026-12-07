@@ -73,6 +73,9 @@ namespace ams::kern::board::nintendo::nx::smc {
         ExosphereLogConfiguration    = 65009,
         ExosphereForceEnableUsb30    = 65010,
         ExosphereSupportedHosVersion = 65011,
+
+        /* Answered by thermosphere, when the kernel runs under it. */
+        ThermosphereReservedMemorySize = 65101,
     };
 
     enum class SmcResult {
@@ -119,6 +122,7 @@ namespace ams::kern::board::nintendo::nx::smc {
     namespace init {
 
         void GetConfig(u64 *out, size_t num_qwords, ConfigItem config_item);
+        bool TryGetConfig(u64 *out, size_t num_qwords, ConfigItem config_item);
         void GenerateRandomBytes(void *dst, size_t size);
         void ReadWriteRegister(u32 *out, u64 address, u32 mask, u32 value);
 

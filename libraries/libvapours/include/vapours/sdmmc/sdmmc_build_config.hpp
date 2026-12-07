@@ -67,6 +67,22 @@
     #define AMS_SDMMC_SET_PLLC4_BASE
     #define AMS_SDMMC_USE_SD_CARD_DETECTOR
 
+#elif defined(ATMOSPHERE_IS_THERMOSPHERE)
+
+    /* Hypervisor (EL2): the SD card is only used by one core while Horizon is asleep, by polling, without an OS. */
+    //#define AMS_SDMMC_THREAD_SAFE
+    //#define AMS_SDMMC_USE_DEVICE_VIRTUAL_ADDRESS
+    //#define AMS_SDMMC_USE_PCV_CLOCK_RESET_CONTROL
+    //#define AMS_SDMMC_USE_DEVICE_DETECTOR
+    //#define AMS_SDMMC_USE_LOGGER
+    //#define AMS_SDMMC_USE_OS_EVENTS
+    //#define AMS_SDMMC_USE_OS_TIMER
+    #define AMS_SDMMC_USE_UTIL_TIMER
+    //#define AMS_SDMMC_ENABLE_MMC_HS400
+    #define AMS_SDMMC_ENABLE_SD_UHS_I
+    #define AMS_SDMMC_SET_PLLC4_BASE
+    //#define AMS_SDMMC_USE_SD_CARD_DETECTOR
+
 #else
     #error "Unknown execution context for ams::sdmmc!"
 #endif

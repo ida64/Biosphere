@@ -31,6 +31,7 @@ namespace ams::secmon {
         SecureMonitorConfigurationFlag_AllowWritingToCalibrationBinarySysmmc  = (1u << 6),
         SecureMonitorConfigurationFlag_ForceEnableUsb30                       = (1u << 7),
         SecureMonitorConfigurationFlag_BootConfigMemoryModeEnabled            = (1u << 8),
+        SecureMonitorConfigurationFlag_EnableHypervisor                       = (1u << 9),
 
         SecureMonitorConfigurationFlag_Default = SecureMonitorConfigurationFlag_IsDevelopmentFunctionEnabledForKernel,
     };
@@ -45,7 +46,8 @@ namespace ams::secmon {
         u8  log_port;
         u8  log_flags;
         u32 log_baud_rate;
-        u32 reserved1[2];
+        u32 hypervisor_memory_address_128kb; /* Memory set aside for the hypervisor and its other guests, if any. */
+        u32 hypervisor_memory_size_128kb;
         EmummcConfiguration emummc_cfg;
 
         constexpr bool IsValid() const { return this->magic == Magic; }
@@ -65,7 +67,9 @@ namespace ams::secmon {
         u8  log_flags;
         u8  reserved0;
         u32 log_baud_rate;
-        u32 reserved1[(0x80 - 0x1C) / sizeof(u32)];
+        u32 hypervisor_memory_address_128kb;
+        u32 hypervisor_memory_size_128kb;
+        u32 reserved1[(0x80 - 0x24) / sizeof(u32)];
 
         constexpr void CopyFrom(const SecureMonitorStorageConfiguration &storage) {
             this->target_firmware = storage.target_firmware;
@@ -75,6 +79,8 @@ namespace ams::secmon {
             this->log_port        = storage.log_port;
             this->log_flags       = storage.log_flags;
             this->log_baud_rate   = storage.log_baud_rate != 0 ? storage.log_baud_rate : 115200;
+            this->hypervisor_memory_address_128kb = storage.hypervisor_memory_address_128kb;
+            this->hypervisor_memory_size_128kb    = storage.hypervisor_memory_size_128kb;
         }
 
         void SetFuseInfo() {
@@ -105,6 +111,10 @@ namespace ams::secmon {
         constexpr bool AllowWritingToCalibrationBinarySysmmc()  const { return (this->flags[0] & SecureMonitorConfigurationFlag_AllowWritingToCalibrationBinarySysmmc)  != 0; }
         constexpr bool IsUsb30ForceEnabled()                    const { return (this->flags[0] & SecureMonitorConfigurationFlag_ForceEnableUsb30)                       != 0; }
         constexpr bool IsBootConfigMemoryModeEnabled()          const { return (this->flags[0] & SecureMonitorConfigurationFlag_BootConfigMemoryModeEnabled)            != 0; }
+        constexpr bool IsHypervisorEnabled()                    const { return (this->flags[0] & SecureMonitorConfigurationFlag_EnableHypervisor)                       != 0; }
+
+        constexpr u64 GetHypervisorMemoryAddress() const { return static_cast<u64>(this->hypervisor_memory_address_128kb) * 128_KB; }
+        constexpr u64 GetHypervisorMemorySize()    const { return static_cast<u64>(this->hypervisor_memory_size_128kb) * 128_KB; }
 
         constexpr bool IsDevelopmentFunctionEnabled(bool for_kern) const { return for_kern ? this->IsDevelopmentFunctionEnabledForKernel() : this->IsDevelopmentFunctionEnabledForUser(); }
     };
@@ -123,6 +133,8 @@ namespace ams::secmon {
         .log_flags       = {},
         .reserved0       = {},
         .log_baud_rate   = 115200,
+        .hypervisor_memory_address_128kb = 0,
+        .hypervisor_memory_size_128kb    = 0,
         .reserved1       = {},
     };
 

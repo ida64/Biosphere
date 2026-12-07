@@ -350,3 +350,59 @@ const fs_offsets_t *get_fs_offsets(enum FS_VER version) {
             fatal_abort(Fatal_UnknownVersion);
     }
 }
+
+#define GET_HOTSWAP_OFFSET_STRUCT_NAME(vers) g_hotswap_offsets##vers
+
+#define DEFINE_HOTSWAP_OFFSET_STRUCT(vers) \
+static const fs_hotswap_offsets_t GET_HOTSWAP_OFFSET_STRUCT_NAME(vers) = { \
+    .sleep_call             = FS_OFFSET##vers##_HOTSWAP_SLEEP_CALL, \
+    .sleep_target           = FS_OFFSET##vers##_HOTSWAP_SLEEP_TARGET, \
+    .wake_call              = FS_OFFSET##vers##_HOTSWAP_WAKE_CALL, \
+    .wake_target            = FS_OFFSET##vers##_HOTSWAP_WAKE_TARGET, \
+    .sdk_mutex_lock         = FS_OFFSET##vers##_HOTSWAP_SDK_MUTEX_LOCK, \
+    .sdk_mutex_unlock       = FS_OFFSET##vers##_HOTSWAP_SDK_MUTEX_UNLOCK, \
+    .rw_lock_write_acquire  = FS_OFFSET##vers##_HOTSWAP_RW_LOCK_WRITE_ACQUIRE, \
+    .rw_lock_write_release  = FS_OFFSET##vers##_HOTSWAP_RW_LOCK_WRITE_RELEASE, \
+    .semaphore_acquire      = FS_OFFSET##vers##_HOTSWAP_SEMAPHORE_ACQUIRE, \
+    .semaphore_release      = FS_OFFSET##vers##_HOTSWAP_SEMAPHORE_RELEASE, \
+    .weak_ptr_lock          = FS_OFFSET##vers##_HOTSWAP_WEAK_PTR_LOCK, \
+    .weak_ptr_release_weak  = FS_OFFSET##vers##_HOTSWAP_WEAK_PTR_RELEASE_WEAK, \
+    .thread_context         = FS_OFFSET##vers##_HOTSWAP_THREAD_CONTEXT, \
+    .fs_core                = FS_OFFSET##vers##_HOTSWAP_FS_CORE, \
+    .sd_detach              = FS_OFFSET##vers##_HOTSWAP_SD_DETACH, \
+    .fat_discard_caches     = FS_OFFSET##vers##_HOTSWAP_FAT_DISCARD_CACHES, \
+    .pf_semaphore           = FS_OFFSET##vers##_HOTSWAP_PF_SEMAPHORE, \
+    .pf_context_enter       = FS_OFFSET##vers##_HOTSWAP_PF_CONTEXT_ENTER, \
+    .pf_context_leave       = FS_OFFSET##vers##_HOTSWAP_PF_CONTEXT_LEAVE, \
+    .pf_volume_lock         = FS_OFFSET##vers##_HOTSWAP_PF_VOLUME_LOCK, \
+    .pf_volume_unlock       = FS_OFFSET##vers##_HOTSWAP_PF_VOLUME_UNLOCK, \
+    .pf_volumes             = FS_OFFSET##vers##_HOTSWAP_PF_VOLUMES, \
+    .pf_volume_size         = FS_OFFSET##vers##_HOTSWAP_PF_VOLUME_SIZE, \
+    .pf_vol_flags           = FS_OFFSET##vers##_HOTSWAP_PF_VOL_FLAGS, \
+    .pf_vol_lock            = FS_OFFSET##vers##_HOTSWAP_PF_VOL_LOCK, \
+    .pf_vol_fat_ring        = FS_OFFSET##vers##_HOTSWAP_PF_VOL_FAT_RING, \
+    .pf_vol_data_ring       = FS_OFFSET##vers##_HOTSWAP_PF_VOL_DATA_RING, \
+    .pf_vol_sfd_count       = FS_OFFSET##vers##_HOTSWAP_PF_VOL_SFD_COUNT, \
+    .pf_vol_sfd_array       = FS_OFFSET##vers##_HOTSWAP_PF_VOL_SFD_ARRAY, \
+    .pf_sfd_size            = FS_OFFSET##vers##_HOTSWAP_PF_SFD_SIZE, \
+    .sd_port_lock           = FS_OFFSET##vers##_HOTSWAP_SD_PORT_LOCK, \
+    .sd_manager_initialized = FS_OFFSET##vers##_HOTSWAP_SD_MANAGER_INITIALIZED, \
+    .sd_manager             = FS_OFFSET##vers##_HOTSWAP_SD_MANAGER, \
+    .sdmmc_sd_activate      = FS_OFFSET##vers##_HOTSWAP_SDMMC_SD_ACTIVATE, \
+    .sdmmc_sd_deactivate    = FS_OFFSET##vers##_HOTSWAP_SDMMC_SD_DEACTIVATE, \
+    .sdmmc_sd_get_cid       = FS_OFFSET##vers##_HOTSWAP_SDMMC_SD_GET_CID, \
+}
+
+DEFINE_HOTSWAP_OFFSET_STRUCT(_2350);
+DEFINE_HOTSWAP_OFFSET_STRUCT(_2350_EXFAT);
+
+const fs_hotswap_offsets_t *get_fs_hotswap_offsets(enum FS_VER version) {
+    switch (version) {
+        case FS_VER_23_5_0:
+            return &(GET_HOTSWAP_OFFSET_STRUCT_NAME(_2350));
+        case FS_VER_23_5_0_EXFAT:
+            return &(GET_HOTSWAP_OFFSET_STRUCT_NAME(_2350_EXFAT));
+        default:
+            return NULL;
+    }
+}

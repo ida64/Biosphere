@@ -66,7 +66,7 @@ namespace ams::secmon {
                 scr.Set<hw::ScrEl3::Aw         >(1); /* CPSR.A is non-secure writable. */
                 scr.Set<hw::ScrEl3::Net        >(0); /* This bit is not implemented. */
                 scr.Set<hw::ScrEl3::Smd        >(0); /* Secure Monitor Call is allowed. */
-                scr.Set<hw::ScrEl3::Hce        >(0); /* Hypervisor Calls are disabled. */ /* TODO: Enable for thermosphere? */
+                scr.Set<hw::ScrEl3::Hce        >(0); /* Hypervisor Calls are disabled (unless there is a hypervisor, see PrepareLowerExceptionLevel). */
                 scr.Set<hw::ScrEl3::Sif        >(1); /* Secure mode cannot fetch instructions from non-secure memory. */
                 scr.Set<hw::ScrEl3::RwCortexA53>(1); /* Reserved bit. N probably sets it because on Cortex A53, this sets kernel as aarch64. */
                 scr.Set<hw::ScrEl3::StCortexA53>(0); /* Reserved bit. On Cortex A53, this sets secure registers to EL3 only. */

@@ -17,6 +17,10 @@
   **No 8 char length restriction!**
 * exosphere based context configuration  
   **This includes full support for multiple emuMMC images**
+* Type 0 (no emulation) is a pure pass-through: FS keeps its own NAND, SD card and paths  
+  **Used for the sysMMC instance under thermosphere's hot swap**
+* Thermosphere hot swap (config item 65103), FS 23.5.0 (FAT32 and exFAT) only  
+  **FS drops its SD caches and powers the card down at sleep, re-identifies and checks it at wake (see `source/hotswap/`)**
 
 ## Compiling
 ### hekate

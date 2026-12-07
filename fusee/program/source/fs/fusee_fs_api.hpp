@@ -102,6 +102,8 @@ namespace ams::fs {
 
     Result CreateFile(const char *path, s64 size);
     Result CreateDirectory(const char *path);
+    Result DeleteFile(const char *path);
+    Result RenameFile(const char *old_path, const char *new_path);
     Result OpenFile(FileHandle *out_file, const char *path, int mode);
 
     Result OpenDirectory(DirectoryHandle *out_dir, const char *path);
@@ -117,6 +119,11 @@ namespace ams::fs {
     Result FlushFile(FileHandle handle);
     Result WriteFile(FileHandle handle, s64 offset, const void *buffer, size_t size, const fs::WriteOption &option);
     Result SetFileSize(FileHandle handle, s64 size);
+
+    /* The first sector, on the SD card, of a file whose clusters are contiguous (CreateFile makes them so), for raw */
+    /* sector I/O while the file exists. Only exFAT records that a file is contiguous (it has no cluster chain then): */
+    /* other file systems aren't supported. */
+    Result GetContiguousFileStartSector(u32 *out_sector, FileHandle handle);
     int GetFileOpenMode(FileHandle handle);
     void CloseFile(FileHandle handle);
 

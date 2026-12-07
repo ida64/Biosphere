@@ -179,6 +179,14 @@ namespace ams::sdmmc::impl {
 
             void PutSdCardToSleep();
             void AwakenSdCard();
+
+            #if defined(ATMOSPHERE_IS_THERMOSPHERE)
+            /* Takes over a card another driver put to sleep (PutSdCardToSleep: still powered, selected at rca, SDHC/SDXC), */
+            /* its host controller already taken over asleep (InitializeAsleep), and wakes both as AwakenSdCard does. */
+            /* PutSdCardToSleep puts them back to sleep afterwards, whatever this returned. */
+            Result AwakenAdoptedSdCard(u32 *out_device_status, u16 rca, u32 memory_capacity, bool is_uhs_i_mode);
+            #endif
+
             Result GetSdCardProtectedAreaCapacity(u32 *out_num_sectors) const;
             Result GetSdCardScr(void *dst, size_t dst_size) const;
             Result GetSdCardSwitchFunctionStatus(void *dst, size_t dst_size, SdCardSwitchFunction switch_function) const;

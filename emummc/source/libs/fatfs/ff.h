@@ -270,6 +270,8 @@ FRESULT f_write_fast (FIL* fp, const void* buff, UINT btw);         /* Fast writ
 FRESULT f_lseek (FIL* fp, FSIZE_t ofs);								/* Move file pointer of the file object */
 FRESULT f_truncate (FIL* fp);										/* Truncate the file */
 FRESULT f_sync (FIL* fp);											/* Flush cached data of the writing file */
+FRESULT f_sync_window (FATFS* fs);									/* Write back the volume's sector window */
+void f_invalidate_window (FATFS* fs);								/* Forget the volume's sector window */
 FRESULT f_opendir (DIR* dp, const TCHAR* path);						/* Open a directory */
 FRESULT f_closedir (DIR* dp);										/* Close an open directory */
 FRESULT f_readdir (DIR* dp, FILINFO* fno);							/* Read a directory item */

@@ -159,6 +159,14 @@ namespace ams::fs {
         R_RETURN(TranslateFatFsError(f_mkdir(path)));
     }
 
+    Result DeleteFile(const char *path) {
+        R_RETURN(TranslateFatFsError(f_unlink(path)));
+    }
+
+    Result RenameFile(const char *old_path, const char *new_path) {
+        R_RETURN(TranslateFatFsError(f_rename(old_path, new_path)));
+    }
+
     Result OpenFile(FileHandle *out_file, const char *path, int mode) {
         /* Find a free file. */
         for (size_t i = 0; i < MaxFiles; ++i) {
@@ -310,6 +318,17 @@ namespace ams::fs {
         /* Check that our expansion succeeded. */
         AMS_ASSERT(f_size(fp) == static_cast<FSIZE_t>(size));
 
+        R_SUCCEED();
+    }
+
+    Result GetContiguousFileStartSector(u32 *out_sector, FileHandle handle) {
+        FIL *fp = GetInternalFile(handle);
+        FATFS *fs = fp->obj.fs;
+
+        /* exFAT, contiguous (no FAT chain), with clusters. */
+        R_UNLESS(fs->fs_type == FS_EXFAT && (fp->obj.stat & 3) == 2 && fp->obj.sclust >= 2, fs::ResultNotImplemented());
+
+        *out_sector = static_cast<u32>(fs->database + static_cast<LBA_t>(fp->obj.sclust - 2) * fs->csize);
         R_SUCCEED();
     }
 
