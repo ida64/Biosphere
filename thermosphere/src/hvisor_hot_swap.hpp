@@ -73,6 +73,15 @@ namespace ams::hvisor {
             static std::optional<std::pair<uintptr_t, u64>> OnWake();
             static void DisarmAlternateBootWatchdog();
 
+            /*
+                Development aid (BOOT_WATCH=1 builds): the booted instance's coldboot watched as the other's boot is (see
+                SampleAlternateBoot): where its cores are, every 10s, and if it isn't up after 60s, our log to the SD card
+                (the booted instance's swap file) before the watchdog resets the console. Boot core, before it starts.
+                Up: when the host says (configuration item 65130, see BootProfile), EndColdbootWatch.
+            */
+            static void WatchColdboot();
+            static void EndColdbootWatch();
+
             // Any core, on every interrupt the hypervisor takes (acknowledged), with the interrupted guest's frame:
             // while the other instance's boot is watched, where each core of it is and how many interrupts it took
             // (logged every 10s), and our log to the SD card if it's not up after 25s

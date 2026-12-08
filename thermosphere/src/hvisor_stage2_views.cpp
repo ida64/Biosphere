@@ -15,6 +15,7 @@
  */
 
 #include "hvisor_stage2_views.hpp"
+#include "hvisor_boot_profile.hpp"
 #include "hvisor_core_context.hpp"
 #include "hvisor_guest.hpp"
 #include "hvisor_synchronization.hpp"
@@ -308,7 +309,10 @@ namespace ams::hvisor {
             case EncodeSysregIss(contextidr_el1):
                 THERMOSPHERE_SET_SYSREG(contextidr_el1, value);
                 if (IsPrimaryRunning()) {
-                    SwitchTo(static_cast<u32>(value));
+                    BootProfile::NoteProcess(static_cast<u32>(value));
+                    if (g_active.load(std::memory_order_acquire)) {
+                        SwitchTo(static_cast<u32>(value));
+                    }
                 }
                 return true;
             default:
@@ -322,11 +326,13 @@ namespace ams::hvisor {
 
     void Stage2Views::SyncTraps()
     {
+        // Views need the stage 1 registers (process switches) and TLB maintenance; the boot profile only the former
         constexpr u64 Traps = HCR_TVM | HCR_TTLB;
         const u64 hcr = THERMOSPHERE_GET_SYSREG(hcr_el2);
-        const bool wanted = g_active.load(std::memory_order_acquire);
-        if (((hcr & Traps) != 0) != wanted) {
-            THERMOSPHERE_SET_SYSREG(hcr_el2, wanted ? hcr | Traps : hcr & ~Traps);
+        const u64 wanted = g_active.load(std::memory_order_acquire) ? Traps :
+            BootProfile::IsFollowingProcesses() ? HCR_TVM : 0;
+        if ((hcr & Traps) != wanted) {
+            THERMOSPHERE_SET_SYSREG(hcr_el2, (hcr & ~Traps) | wanted);
             isb();
         }
     }

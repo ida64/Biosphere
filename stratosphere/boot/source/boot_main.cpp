@@ -23,7 +23,6 @@
 #include "boot_fan_enable.hpp"
 #include "boot_pinmux_initial_configuration.hpp"
 #include "boot_repair_boot_images.hpp"
-#include "boot_splash_screen.hpp"
 #include "boot_power_utils.hpp"
 
 namespace ams {
@@ -146,12 +145,8 @@ namespace ams {
         /* Talk to PMIC/RTC, set boot reason with SPL. */
         boot::DetectBootReason();
 
-        /* Display the splash screen and check the battery charge. */
+        /* Check that the battery has enough to boot. No splash screen: it held the boot up for over two seconds. */
         if (hw_type != spl::HardwareType::Calcio) {
-            /* Display splash screen for two seconds. */
-            boot::ShowSplashScreen();
-
-            /* Check that the battery has enough to boot. */
             boot::CheckBatteryCharge();
         }
 

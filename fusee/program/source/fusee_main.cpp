@@ -25,6 +25,8 @@
 #include "fusee_external_package.hpp"
 #include "fusee_setup_horizon.hpp"
 #include "fusee_secmon_sync.hpp"
+#include "fusee_stratosphere.hpp"
+#include "fusee_boot_profile.hpp"
 
 namespace ams::nxboot {
 
@@ -101,14 +103,18 @@ namespace ams::nxboot {
     }
 
     void Main() {
+        MarkBootStep(BootStep_Main);
+
         /* Perform secure hardware initialization. */
         SecureInitialize(true);
+        MarkBootStep(BootStep_SecureInitialized);
 
         /* Overclock the bpmp. */
         clkrst::SetBpmpClockRate(fuse::GetSocType() == fuse::SocType_Mariko ? clkrst::BpmpClockRate_589MHz : clkrst::BpmpClockRate_576MHz);
 
         /* Initialize Sdram. */
         InitializeSdram();
+        MarkBootStep(BootStep_SdramInitialized);
 
         /* Initialize cache. */
         hw::InitializeDataCache();
@@ -120,33 +126,38 @@ namespace ams::nxboot {
                 ShowFatalError("Failed to initialize the SD card: 0x%08" PRIx32 "\n", result.GetValue());
             }
         }
+        MarkBootStep(BootStep_SdCardInitialized);
 
         /* Mount SD card. */
         if (!fs::MountSdCard()) {
             ShowFatalError("Failed to mount the SD card.");
         }
+        MarkBootStep(BootStep_SdCardMounted);
 
         /* If we have a fatal error, save and display it. */
         SaveAndShowFatalError();
 
         /* Open the external package. */
         OpenExternalPackage();
+        MarkBootStep(BootStep_PackageOpened);
 
         /* Load the memory training overlay. */
         LoadOverlay(g_package_file, OverlayId_MemoryTraining);
 
         /* Do memory training. */
         DoMemoryTraining();
+        MarkBootStep(BootStep_MemoryTrained);
 
         /* Read the rest of the archive file. */
         ReadFullExternalPackage();
+        MarkBootStep(BootStep_PackageRead);
 
         /* Save the memory training overlay. */
         SaveMemoryTrainingOverlay();
 
-        /* Initialize display (splash screen will be visible from this point onwards). */
-        InitializeDisplay();
-        ShowDisplay();
+        /* No splash screen: Horizon brings the display up itself, and the panel's power-up and power-down sequences */
+        /* cost us over half a second (the hypervisor's screen log, which needs it on, brings it up below). */
+        MarkBootStep(BootStep_DisplayShown);
 
         /* Close the external package. */
         CloseExternalPackage();
@@ -163,13 +174,18 @@ namespace ams::nxboot {
         /* Restore secure monitor code. */
         RestoreSecureMonitorOverlay();
 
-        /* Finalize display. */
-        if (!ShouldKeepDisplayOn()) {
-            FinalizeDisplay();
+        /* The hypervisor's screen log draws in our framebuffer, on a display left on for it. */
+        if (ShouldKeepDisplayOn()) {
+            InitializeDisplay();
+            ShowDisplay();
         }
 
         /* Finalize sd card. */
         FinalizeSdCard();
+
+        /* Hand our timeline to the hypervisor, while it is still in package2 (exosphere loads that once we're done) */
+        MarkBootStep(BootStep_Finalized);
+        SetHypervisorLoaderMarks(GetBootStepMarks(), BootStep_Count);
 
         /* Finalize the data cache. */
         hw::FinalizeDataCache();

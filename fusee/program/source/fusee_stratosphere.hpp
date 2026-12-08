@@ -40,4 +40,7 @@ namespace ams::nxboot {
     /* Tells the hypervisor (in the package2 RebuildPackage2 built) where the other instance's image is. */
     void SetHotSwapImageAddress(u64 address);
 
+    /* Hands our boot's timeline (fusee_boot_profile.hpp) to the hypervisor in that package2, if there's one. */
+    void SetHypervisorLoaderMarks(const u32 *marks, size_t count);
+
 }

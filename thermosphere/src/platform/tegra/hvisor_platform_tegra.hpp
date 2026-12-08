@@ -113,6 +113,9 @@ namespace ams::hvisor::platform {
     */
     void SetWatchdog(u32 seconds);
 
+    // Tegra only, from any core: the SoC's microsecond counter (TIMERUS), which counts from its reset
+    u32 ReadMicrosecondCounter();
+
     /*
         Tegra (Nintendo) only, boot core, on wake, nothing of the SD card's in use: the PMIC's and its RTC's interrupt
         status, which Horizon's boot sysmodule takes its boot reason from, logged and cleared (reading does). For a

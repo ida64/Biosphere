@@ -64,6 +64,7 @@ _ZN3ams6hvisor8bootInfoE:
     .quad   0                               // alternateAreaSize
     .quad   0                               // alternateImageAddress
     .quad   0                               // stashSize
+    .fill   24, 4, 0                        // loaderMarks
 
 _start1:
     mov     x19, #1

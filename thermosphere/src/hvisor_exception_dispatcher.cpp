@@ -24,6 +24,7 @@
 #include "hvisor_memory_map.hpp"
 #include "hvisor_scheduler.hpp"
 #include "hvisor_stage2_views.hpp"
+#include "hvisor_boot_profile.hpp"
 
 #include "traps/hvisor_traps_data_abort.hpp"
 #include "traps/hvisor_traps_hvc.hpp"
@@ -171,6 +172,8 @@ namespace ams::hvisor {
 
             // What per-process views of the guest's memory need trapped (see Stage2Views)
             Stage2Views::SyncTraps();
+            // The boot profile's idle time, and wfi trapped for it while it follows the processes
+            BootProfile::OnGuestResume();
 
             // Virtual counter, timers
             currentCoreCtx->GetCurrentVCpu()->PrepareToRun(frame);

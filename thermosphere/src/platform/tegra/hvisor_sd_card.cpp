@@ -1251,16 +1251,6 @@ namespace ams::hvisor::platform {
 
     namespace {
 
-        constexpr u32 SelfTestTransferSectors   = (1u << 20) / SdCard::SectorSize;
-        constexpr u32 SelfTestTransfers         = 64;
-
-        // Sector 0's CRC32 as the self-test read it (the live test compares; 0: none yet)
-        u32 g_selfTestSector0Crc;
-
-        // The card's size and the speed mode the driver picked, by the coldboot self-test (0: none yet)
-        u32 g_coldbootSectorCount;
-        sdmmc::SpeedMode g_coldbootSpeedMode;
-
         // Our log, as saved into the booted instance's swap file (its sectors 1 on, see SaveLogToSwapFile; then the
         // booted instance's coldboot area, see SaveLogLive)
         constexpr size_t SavedLogSize = 32 * 1024;
@@ -1319,113 +1309,22 @@ namespace ams::hvisor::platform {
             WaitMicroSeconds(10000);
         }
 
-        u32 Crc32(const volatile u8 *data, size_t size)
-        {
-            u32 crc = 0xFFFFFFFFu;
-            for (size_t i = 0; i < size; i++) {
-                crc ^= data[i];
-                for (u32 bit = 0; bit < 8; bit++) {
-                    crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1));
-                }
-            }
-            return ~crc;
-        }
-
     }
 
-    /*
-        Read only. Initializes the card (power cycle included), logs its capacity, speed mode and RCA; power-cycles
-        and initializes it again, logs the RCA it hands out then (whether the card's RCA is stable); reads sector 0
-        and logs its CRC32 and boot signature; reads the first 64MB in 1MB transfers into the DMA window and logs the
-        throughput; finalizes. If Horizon then reports the SD card as removed, it didn't find the card as it left it.
-    */
-    void SdCard::RunSelfTest()
+    void SdCard::CaptureColdbootState()
     {
-        // Hand the card back the way FS expects it: powered off before Horizon starts (it identifies the card itself),
-        // or if FS's hot swap hook powered it down on its way to sleep (it identifies the card again on wake); selected
-        // otherwise (FS without the hook, on wake). If the hook refused (the card may be in use), leave it alone.
-        const bool coldboot = CoreContext::IsColdboot();
-        const auto fsSleepResult = HotSwap::GetFsSleepResult();
-        if (!coldboot && fsSleepResult.has_value() && *fsSleepResult != 0) {
-            DEBUG("EL2: SD self-test: skipped, FS didn't let go of the card (0x%lx)\n", *fsSleepResult);
-            return;
-        }
-        const FinalState finalState = coldboot || fsSleepResult.has_value() ? FinalState::PoweredOff : FinalState::Selected;
-        const char *finalStateName = finalState == FinalState::PoweredOff ? "PoweredOff" : "Selected";
+        ENSURE(!g_session.active && CoreContext::IsColdboot());
 
-        DEBUG("EL2: SD self-test (%s): start (read only), will leave the card %s\n", coldboot ? "coldboot" : "wake", finalStateName);
-
-        u64 start = GetMicroSeconds();
-        Result result = Initialize();
-        if (R_FAILED(result)) {
-            // Whether a second try right after works tells a transient (settling) failure from a configuration one
-            DEBUG("EL2: SD self-test: Initialize failed (0x%x), trying again in 500 ms\n", result.GetValue());
-            for (const u64 waitStart = GetMicroSeconds(); GetMicroSeconds() - waitStart < 500'000;) {
-            }
-            start = GetMicroSeconds();
-            result = Initialize();
-        }
-        if (R_FAILED(result)) {
-            DEBUG("EL2: SD self-test: Initialize failed (0x%x)\n", result.GetValue());
-            return;
-        }
-        DEBUG(
-            "EL2: SD self-test: initialized in %lu ms: %u sectors (%u MB), %s, %u-bit, RCA 0x%04x\n",
-            (GetMicroSeconds() - start) / 1000, GetSectorCount(), GetSectorCount() / 2048, GetSpeedModeName(),
-            g_session.busWidth == sdmmc::BusWidth_4Bit ? 4 : g_session.busWidth == sdmmc::BusWidth_8Bit ? 8 : 1, GetRca()
-        );
-        if (coldboot) {
-            g_coldbootSectorCount = GetSectorCount();
-            g_coldbootSpeedMode = g_session.speedMode;
-        }
-
-        const u16 firstRca = GetRca();
-        start = GetMicroSeconds();
-        result = Restart();
-        if (R_FAILED(result)) {
-            DEBUG("EL2: SD self-test: power cycle + init failed (0x%x)\n", result.GetValue());
-            Finalize(finalState);
-            return;
-        }
-        DEBUG(
-            "EL2: SD self-test: power cycle + init again in %lu ms: RCA 0x%04x (%s), %s\n",
-            (GetMicroSeconds() - start) / 1000, GetRca(), GetRca() == firstRca ? "same" : "DIFFERENT", GetSpeedModeName()
-        );
-
-        const uintptr_t buffer = GetDmaBufferAddress();
-        ENSURE(GetDmaBufferSize() >= SelfTestTransferSectors * SectorSize);
-
-        result = Read(0, 1, buffer);
-        if (R_SUCCEEDED(result)) {
-            const volatile u8 *sector0 = reinterpret_cast<const volatile u8 *>(buffer);
-            g_selfTestSector0Crc = Crc32(sector0, SectorSize);
-            DEBUG(
-                "EL2: SD self-test: sector 0 CRC32 0x%08x, signature %02x %02x\n",
-                g_selfTestSector0Crc, sector0[510], sector0[511]
-            );
-        } else {
-            DEBUG("EL2: SD self-test: reading sector 0 failed (0x%x)\n", result.GetValue());
-        }
-
-        u32 done = 0;
-        start = GetMicroSeconds();
-        for (; done < SelfTestTransfers && R_SUCCEEDED(result); done++) {
-            result = Read(done * SelfTestTransferSectors, SelfTestTransferSectors, buffer);
-        }
-        const u64 elapsed = GetMicroSeconds() - start;
-        if (R_FAILED(result)) {
-            DEBUG("EL2: SD self-test: read of MB %u failed (0x%x)\n", done - 1, result.GetValue());
-        } else {
-            // In hundredths of MB/s
-            const u64 rate = elapsed != 0 ? SelfTestTransfers * 100ul * 1'000'000ul / elapsed : 0;
-            DEBUG(
-                "EL2: SD self-test: read %u MB in %lu us: %lu.%02lu MB/s\n",
-                SelfTestTransfers, elapsed, rate / 100, rate % 100
-            );
-        }
-
-        Finalize(finalState);
-        DEBUG("EL2: SD self-test: done (final state: %s), RCA 0x%04x\n", finalStateName, GetRca());
+        // As Initialize and Finalize do it around the same reads, minus the card: I2C5 set up, then put back
+        HardwareState saved;
+        SaveHardwareState(saved);
+        sd_card_glue::ResetDriverState();
+        EnableI2c5();
+        sdmmc::impl::i2c_impl::SetRegisterAddress(sdmmc::impl::i2c_impl::Port_5, dd::QueryIoMapping(0x7000D000, 0x1000));
+        sdmmc::impl::i2c_impl::Initialize(sdmmc::impl::i2c_impl::Port_5);
+        LogPmicDiff();
+        LogMax77621Diff();
+        RestoreHardwareState(saved);
     }
 
     namespace {

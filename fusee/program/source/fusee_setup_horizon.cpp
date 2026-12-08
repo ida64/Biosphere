@@ -27,6 +27,7 @@
 #include "fusee_malloc.hpp"
 #include "fusee_secmon_sync.hpp"
 #include "fusee_stratosphere.hpp"
+#include "fusee_boot_profile.hpp"
 #include "fs/fusee_fs_api.hpp"
 
 namespace ams::nxboot {
@@ -982,6 +983,7 @@ namespace ams::nxboot {
 
         /* Derive all keys. */
         DeriveAllKeys(soc_type);
+        MarkBootStep(BootStep_KeysDerived);
 
         /* Determine whether we're using emummc. */
         const bool emummc_enabled = ConfigureEmummc();
@@ -992,6 +994,7 @@ namespace ams::nxboot {
         /* Initialize emummc. */
         /* NOTE: SYSTEM:/ accessible past this point. */
         InitializeEmummc(emummc_enabled, g_emummc_cfg);
+        MarkBootStep(BootStep_StorageReady);
 
         /* Read bootloader. */
         const u8 * const package1 = LoadPackage1(soc_type);
@@ -1001,9 +1004,11 @@ namespace ams::nxboot {
 
         /* Read/decrypt package2. */
         u8 * const package2 = LoadBootConfigAndPackage2();
+        MarkBootStep(BootStep_PackagesLoaded);
 
         /* Setup warmboot firmware. */
         LoadWarmbootFirmware(soc_type, target_firmware, package1);
+        MarkBootStep(BootStep_WarmbootLoaded);
 
         /* Decide whether to use nogc patches. */
         const bool nogc_enabled = IsNogcEnabled(target_firmware);
@@ -1014,15 +1019,18 @@ namespace ams::nxboot {
         if (g_hot_swap_configured) {
             BuildHotSwapImage(soc_type, target_firmware, nogc_enabled);
         }
+        MarkBootStep(BootStep_HotSwapImageBuilt);
 
         /* Decide what KIPs/patches we're loading. With hot swap, emummc goes into FS whether this instance is an */
         /* emuMMC one or not: it carries FS's hot swap hooks (it emulates nothing for a sysMMC instance). */
         ResetStratosphereConfiguration();
         const bool inject_emummc = emummc_enabled || g_hot_swap_configured;
         const auto fs_version = ConfigureStratosphere(package2, target_firmware, inject_emummc, nogc_enabled, true);
+        MarkBootStep(BootStep_StratosphereConfigured);
 
         /* Setup exosphere. */
         const bool hypervisor_enabled = ConfigureExosphere(soc_type, target_firmware, emummc_enabled, fs_version);
+        MarkBootStep(BootStep_ExosphereConfigured);
 
         /* Start CPU. */
         StartCpu();
@@ -1034,9 +1042,11 @@ namespace ams::nxboot {
         if (g_hot_swap_configured && hypervisor_enabled) {
             SetHotSwapImageAddress(HotSwapImageStagingAddress);
         }
+        MarkBootStep(BootStep_Package2Rebuilt);
 
         /* Wait for confirmation that exosphere is ready. */
         WaitSecureMonitorState(pkg1::SecureMonitorState_Initialized);
+        MarkBootStep(BootStep_SecureMonitorReady);
     }
 
     bool ShouldKeepDisplayOn() {

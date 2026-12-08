@@ -27,6 +27,7 @@
 #include "../cpu/hvisor_cpu_caches.hpp"
 #include "../cpu/hvisor_cpu_sysreg_general.hpp"
 #include "../hvisor_boot_info.hpp"
+#include "../hvisor_boot_profile.hpp"
 
 #include "../hvisor_debug_manager.hpp"
 #if THERMOSPHERE_SCREEN_LOG
@@ -171,6 +172,7 @@ namespace ams::hvisor::traps {
         // NN doesn't truncate, Arm TF does.
         // Note: clear NN ABI-breaking bits
         u32 funcId = frame->x[0] & ~0xFF00;
+        BootProfile::NoteSmc(smcId, funcId, frame->x[1]);
 
         // Messages to the secondary guest, its screen and keyboard, pausing us (see hvisor_guest_mailbox.hpp,
         // hvisor_guest_display.hpp, hvisor_guest_pause.hpp)
@@ -223,11 +225,15 @@ namespace ams::hvisor::traps {
         //    and resumes it, restores it, or only that (see HotSwap::ArmSelfSwap); 1 if it will.
         //  - 65127 (SD_SELFTEST builds, Tegra): the PMIC's interrupt registers into our log, the clear-on-read ones last
         //    (see platform::LogPmicInterruptsLive); 0.
+        //  - 65130: a boot profile mark from the host (see hvisor_boot_profile.hpp); the generic timer's tick.
+        //  - 65131: the boot profile into our log, recording stops; the number of entries.
         constexpr u32 getConfigUserFunctionId   = 0xC3000002; // smc #0
         constexpr u32 getConfigKernelFunctionId = 0xC3000004; // smc #1
         constexpr u64 hypervisorInfoConfigItem  = 65100;
         constexpr u64 reservedMemoryConfigItem  = 65101;
         constexpr u64 logSizeConfigItem         = 65102;
+        constexpr u64 bootProfileMarkConfigItem = 65130;
+        constexpr u64 bootProfileDumpConfigItem = 65131;
         constexpr u64 logChunkConfigItems       = 0x40000000;
         [[maybe_unused]] constexpr u64 alternateBootConfigItem = 65116;
         [[maybe_unused]] constexpr u64 watchdogTestConfigItem = 65117;
@@ -250,6 +256,13 @@ namespace ams::hvisor::traps {
             } else if (item == logSizeConfigItem) {
                 frame->x[0] = 0;
                 frame->x[1] = DebugLogGetWrittenSize();
+            } else if (item == bootProfileMarkConfigItem) {
+                frame->x[0] = 0;
+                frame->x[1] = BootProfile::MarkHost();
+                HotSwap::EndColdbootWatch();
+            } else if (item == bootProfileDumpConfigItem) {
+                frame->x[0] = 0;
+                frame->x[1] = BootProfile::Dump();
             } else if (item == HotSwap::HotSwapConfigItem) {
                 frame->x[0] = 0;
                 frame->x[1] = (HotSwap::IsAlternateImageAvailable() ? 1 : 0) | (HotSwap::IsAlternateInstanceRunning() ? 2 : 0);

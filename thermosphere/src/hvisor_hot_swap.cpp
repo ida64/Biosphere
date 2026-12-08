@@ -130,12 +130,10 @@ namespace ams::hvisor {
         // Whether what's watched is a boot from scratch (a resume saves its log once its FS is back instead: the card
         // can't be brought up before that, see OnWake)
         bool g_watchingFreshBoot;
+        // Whether it's the booted instance's coldboot (see WatchColdboot)
+        bool g_watchingColdboot;
         // The other instance's: its log is saved again and again (see SampleAlternateBoot), the latest calls matter
         constexpr u32 MaxAlternateSmcsLogged = 100;
-        constexpr u32 MaxColdbootSmcsLogged = 150;
-        u64 g_coldbootTraceStartTicks;
-        u32 g_coldbootSmcsLogged;
-        u32 g_coldbootCountedSmcs;
         constexpr u32 AlternateBootWatchdogSeconds = 30;
         constexpr u64 AlternateBootMaxSeconds = 90;
         // Late enough to see it come up slowly (its secure monitor calls keep the watchdog off meanwhile)
@@ -662,6 +660,25 @@ namespace ams::hvisor {
         DEBUG("EL2: hot swap: the other instance is up, watchdog off\n");
     }
 
+    void HotSwap::WatchColdboot()
+    {
+        DEBUG("EL2: watching this coldboot (BOOT_WATCH): where the cores are every %lus, our log to the SD card if it hangs\n", SampleSeconds);
+        g_watchingColdboot = true;
+        g_alternateBootWatchdog = true;
+        g_alternateBootStartTicks = GetTicks();
+        GenericTimer::SetTimeoutTicks(THERMOSPHERE_GET_SYSREG(cntfrq_el0));
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+        platform::SetWatchdog(AlternateBootWatchdogSeconds);
+#endif
+    }
+
+    void HotSwap::EndColdbootWatch()
+    {
+        if (std::exchange(g_watchingColdboot, false) && g_alternateBootWatchdog) {
+            DisarmAlternateBootWatchdog();
+        }
+    }
+
     void HotSwap::NoteSmcForwarded(const ExceptionStackFrame *frame, u32 smcId, u32 functionId)
     {
         // Not the power calls (PSCI), some of which only return on wake or never (CPU_SUSPEND, CPU_OFF)
@@ -955,12 +972,28 @@ namespace ams::hvisor {
         if (sample != 0 && sample != g_lastSample[core]) {
             g_lastSample[core] = sample;
             DEBUG(
-                "EL2: hot swap: other instance at %lu s, core %u: pc 0x%lx spsr 0x%lx ttbr0 0x%lx; "
+                "EL2: hot swap: other instance at %lu s, core %u: pc 0x%lx spsr 0x%lx ttbr0 0x%lx vbar 0x%lx contextidr %lu; "
                 "%lu interrupts so far, this one %u; %u smcs logged, %u counted, last 0x%lx x1 0x%lx\n",
                 sample * SampleSeconds, core, frame->elr_el2, frame->spsr_el2, THERMOSPHERE_GET_SYSREG(ttbr0_el1),
+                THERMOSPHERE_GET_SYSREG(vbar_el1), THERMOSPHERE_GET_SYSREG(contextidr_el1),
                 g_interruptCount[core], irqId, g_alternateSmcsLogged, g_alternateRandomSmcs, g_lastAlternateSmc,
                 g_lastAlternateSmcArgument
             );
+            // Its call chain (frame pointers: the kernel keeps them, so do most of Horizon's processes), lr first
+            {
+                char chain[160];
+                int length = sprintf(chain, "lr 0x%lx", frame->x[30]);
+                u64 fp = frame->x[29];
+                for (u32 i = 0; i < 8 && fp != 0 && (fp & 0xF) == 0; i++) {
+                    u64 record[2] = {};
+                    if (GuestReadMemory(fp, sizeof(record), record) != sizeof(record)) {
+                        break;
+                    }
+                    length += sprintf(chain + length, " 0x%lx", record[1]);
+                    fp = record[0];
+                }
+                DEBUG("EL2: hot swap: core %u calls: %s\n", core, chain);
+            }
             DEBUG(
                 "EL2: hot swap: core %u last interrupted user code: pc 0x%lx ttbr0 0x%lx\n",
                 core, g_lastUserPc[core], g_lastUserTtbr0[core]
@@ -987,9 +1020,9 @@ namespace ams::hvisor {
         // A boot from scratch silent long enough that the watchdog (restarted by its calls) is about to reset the
         // console: the log first (a call another core makes meanwhile can be later than now)
         const u64 lastCall = std::max(__atomic_load_n(&g_lastAlternateSmcTicks, __ATOMIC_RELAXED), g_alternateBootStartTicks);
-        if (g_watchingFreshBoot && lastCall < now && now - lastCall >= AlternateBootSilentSeconds * frequency) {
+        if ((g_watchingFreshBoot || g_watchingColdboot) && lastCall < now && now - lastCall >= AlternateBootSilentSeconds * frequency) {
             SaveAlternateBootLog("made no secure monitor call for a while");
-        } else if (g_watchingFreshBoot && elapsed >= AlternateBootLogSaveTicks()) {
+        } else if ((g_watchingFreshBoot || g_watchingColdboot) && elapsed >= AlternateBootLogSaveTicks()) {
             SaveAlternateBootLog("isn't up after 60s");
         }
 #endif
@@ -1006,8 +1039,7 @@ namespace ams::hvisor {
         }
         // The first ones, to see how far its boot gets, but for the kernel's random numbers and register accesses and
         // the user crypto ones (hundreds of them, early on), only counted, and the log lines (their text is logged);
-        // with the time since it started, in ms. Development aid: on coldboot as well (since the first one), to
-        // compare with a boot that comes up.
+        // with the time since it started, in ms.
         constexpr u32 GenerateRandomBytesKernelFunctionId = 0xC3000005;
         constexpr u32 ReadWriteRegisterFunctionId = 0xC3000008;
         constexpr u32 UserCryptoFunctionId = 0xC3000007;
@@ -1029,26 +1061,9 @@ namespace ams::hvisor {
             }
         }
 
-        // The booted instance: traced on coldboot only, but when it resumes (watched, see OnWake)
+        // The booted instance: watched only when it resumes (see OnWake) or with BOOT_WATCH (see WatchColdboot); its
+        // coldboot's calls are in the boot profile (see BootProfile::NoteSmc)
         if (!g_alternateInstanceRunning && !g_alternateBootWatchdog) {
-            if (!currentCoreCtx->IsColdboot()) {
-                return false;
-            }
-            if (g_coldbootTraceStartTicks == 0) {
-                g_coldbootTraceStartTicks = GetTicks();
-            }
-            if ((smcId == 1 && (functionId == GenerateRandomBytesKernelFunctionId || functionId == ReadWriteRegisterFunctionId)) ||
-                (smcId == 0 && functionId == UserCryptoFunctionId)) {
-                g_coldbootCountedSmcs++;
-            } else if (functionId != HotSwapLogFunctionId && g_coldbootSmcsLogged < MaxColdbootSmcsLogged) {
-                g_coldbootSmcsLogged++;
-                DEBUG(
-                    "EL2: coldboot trace at %lu ms (core %u, %u counted): smc #%u 0x%08x x1 0x%lx x2 0x%lx x3 0x%lx\n",
-                    (GetTicks() - g_coldbootTraceStartTicks) * 1000 / THERMOSPHERE_GET_SYSREG(cntfrq_el0),
-                    currentCoreCtx->GetCoreId(), g_coldbootCountedSmcs, smcId, functionId, frame->ReadRegister(1),
-                    frame->ReadRegister(2), frame->ReadRegister(3)
-                );
-            }
             return false;
         }
 

@@ -990,8 +990,9 @@ namespace ams::nxboot {
             u64 alternate_area_size;
             u64 alternate_image_address;
             u64 stash_size;
+            u32 loader_marks[24];
         };
-        static_assert(sizeof(HypervisorBootInfo) == 0x68);
+        static_assert(sizeof(HypervisorBootInfo) == 0xC8);
 
         const u8 *LoadHypervisor(s64 *out_size) {
             const auto &external_package = GetExternalPackage();
@@ -1117,6 +1118,18 @@ namespace ams::nxboot {
             ShowFatalError("No room was set aside for hot swap!\n");
         }
         boot_info.alternate_image_address = address;
+        std::memcpy(g_hypervisor_boot_info, std::addressof(boot_info), sizeof(boot_info));
+    }
+
+    void SetHypervisorLoaderMarks(const u32 *marks, size_t count) {
+        /* No hypervisor in this boot: nobody to tell */
+        if (g_hypervisor_boot_info == nullptr) {
+            return;
+        }
+
+        HypervisorBootInfo boot_info;
+        std::memcpy(std::addressof(boot_info), g_hypervisor_boot_info, sizeof(boot_info));
+        std::memcpy(boot_info.loader_marks, marks, std::min(count, util::size(boot_info.loader_marks)) * sizeof(u32));
         std::memcpy(g_hypervisor_boot_info, std::addressof(boot_info), sizeof(boot_info));
     }
 

@@ -104,8 +104,10 @@ namespace ams::hvisor::platform {
             static bool Finalize(FinalState finalState);
 
 #if THERMOSPHERE_SD_SELFTEST
-            // Boot core, before the primary guest starts or resumes. Read only. See the .cpp.
-            static void RunSelfTest();
+            // Boot core, coldboot, before the primary guest starts: the PMIC's and the CPU/GPU regulators' registers as
+            // the boot chain left them, for RestoreColdbootPowerState (hot swap) and the wake logs to compare with. I2C
+            // only: the card isn't touched.
+            static void CaptureColdbootState();
 
             // Boot core: logs the state of the card's supplies, pins, clocks and controller, changing nothing
             static void LogHardwareState(const char *when);

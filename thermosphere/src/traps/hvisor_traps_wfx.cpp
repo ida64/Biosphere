@@ -19,11 +19,17 @@
 #include "../hvisor_core_context.hpp"
 #include "../hvisor_generic_timer.hpp"
 #include "../hvisor_vcpu.hpp"
+#include "../hvisor_guest.hpp"
+#include "../hvisor_boot_profile.hpp"
 
 namespace ams::hvisor::traps {
 
     void WaitForInterrupt()
     {
+        if (currentCoreCtx->GetCurrentVCpu()->GetGuest().IsPrimary()) {
+            BootProfile::NoteIdle();
+        }
+
         VCpu *vcpu = currentCoreCtx->GetCurrentVCpu();
         const u64 now = GenericTimer::GetSystemTick();
 

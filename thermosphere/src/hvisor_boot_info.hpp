@@ -86,9 +86,14 @@ namespace ams::hvisor {
         // +0x68: size of the stash (see above), multiple of 2MB, 0 if there's no hot swap: the instances' RAM images
         // while they're asleep (see SdCard::SwapRam)
         u64 stashSize;
+
+        // +0x70: the SoC's microsecond counter (TIMERUS) at each step of the loader's boot (fusee's BootStep), 0 for
+        // a step not reached; for the boot profile (see hvisor_boot_profile.hpp)
+        static constexpr size_t MaxLoaderMarks = 24;
+        u32 loaderMarks[MaxLoaderMarks];
     };
     static_assert(std::is_standard_layout_v<BootInfo>);
-    static_assert(sizeof(BootInfo) == 0x68);
+    static_assert(sizeof(BootInfo) == 0xC8);
 
     // start.s
     extern BootInfo bootInfo;

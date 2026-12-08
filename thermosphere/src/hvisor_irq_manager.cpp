@@ -21,6 +21,7 @@
 #include "hvisor_core_context.hpp"
 #include "hvisor_guest.hpp"
 #include "hvisor_hot_swap.hpp"
+#include "hvisor_boot_profile.hpp"
 #include "hvisor_guest_timers.hpp"
 #include "hvisor_scheduler.hpp"
 #include "hvisor_transport_interface.hpp"
@@ -183,6 +184,8 @@ namespace ams::hvisor {
 
         // Hot swap, development aid: where the other instance's boot is (see there)
         HotSwap::SampleAlternateBoot(frame, irqId);
+        // Where the guest's time goes while it boots (see BootProfile)
+        BootProfile::SampleGuest(frame);
 
         //DEBUG("EL2 [core %u]: Received irq %x\n", currentCoreCtx->GetCoreId(), irqId);
         if (irqId == GicV2Distributor::spuriousIrqId) {

@@ -16,6 +16,7 @@
 
 #include "defines.hpp"
 
+#include "hvisor_boot_profile.hpp"
 #include "hvisor_core_context.hpp"
 #include "hvisor_debug_manager.hpp"
 #include "hvisor_exception_dispatcher.hpp"
@@ -198,6 +199,9 @@ namespace ams::hvisor {
     void Main(ExceptionStackFrame *frame, u64 pct)
     {
         const bool isBootCore = currentCoreCtx->IsBootCore();
+        if (isBootCore && CoreContext::IsColdboot()) {
+            BootProfile::Start(pct);
+        }
 
         // The frame we're given is the one the guest will be entered with (see start.s);
         // debug events reported below refer to it.
@@ -242,7 +246,9 @@ namespace ams::hvisor {
 
             // The other Horizon instance's image (hot swap) lies in the primary guest's RAM: take it before that runs
             if (CoreContext::IsColdboot()) {
+                BootProfile::Mark("hypervisor initialized");
                 HotSwap::LoadAlternateImage();
+                BootProfile::Mark("hot swap image loaded");
 #if defined(PLATFORM_TEGRA_T210_NINTENDO)
                 // The pins as the boot chain left them, for the other instance to start with (see HotSwap)
                 platform::SaveColdbootPinState();
@@ -251,7 +257,11 @@ namespace ams::hvisor {
 #if THERMOSPHERE_SD_SELFTEST == 1
             // Only this core runs, the primary guest hasn't started or resumed yet
             if (CoreContext::IsColdboot()) {
-                platform::SdCard::RunSelfTest();
+                platform::SdCard::CaptureColdbootState();
+                BootProfile::Mark("coldboot PMIC state captured");
+#if THERMOSPHERE_BOOT_WATCH
+                HotSwap::WatchColdboot();
+#endif
             } else {
                 platform::SdCard::MarkLogSaveStart();
                 platform::SdCard::LogHardwareState("wake");
@@ -291,6 +301,7 @@ namespace ams::hvisor {
             if (CoreContext::IsColdboot() && platform::AreSecondaryGuestsPresent()) {
                 platform::LoadSecondaryGuests();
                 StartSecondaryGuests();
+                BootProfile::Mark("secondary guests started", Guest::GetCount() - 1);
             } else if (!CoreContext::IsColdboot() && platform::AreSecondaryGuestsPresent()) {
                 // Their state survived (see Guest::instances): they carry on, each vCPU once its core is back
                 DEBUG("EL2: waking up, the secondary guests resume\n");
@@ -305,6 +316,7 @@ namespace ams::hvisor {
             "EL2: core %u entering the kernel at 0x%lx, x0 = 0x%lx\n",
             currentCoreCtx->GetCoreId(), currentCoreCtx->GetKernelEntrypoint(), currentCoreCtx->GetKernelArgument()
         );
+        BootProfile::MarkKernelEntry(currentCoreCtx->GetCoreId(), currentCoreCtx->GetKernelEntrypoint());
         DebugManager::GetInstance().ReportEvent(breakOnBoot ? DebugEventInfo::DebuggerBreak : DebugEventInfo::CoreOn);
     }
 

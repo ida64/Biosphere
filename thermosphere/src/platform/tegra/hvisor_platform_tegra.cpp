@@ -441,6 +441,11 @@ namespace ams::hvisor::platform {
         write(watchdog + 0x8, BIT(0));          // start the counter
     }
 
+    u32 ReadMicrosecondCounter()
+    {
+        return *reinterpret_cast<volatile u32 *>(g_timerVa + 0x10);   // TIMERUS_CNTR_1US
+    }
+
     bool IsResumeButtonComboHeld()
     {
         // Both volume buttons, which are active low; we only read the pins, they're Horizon's

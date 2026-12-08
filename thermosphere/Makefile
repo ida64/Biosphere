@@ -94,6 +94,9 @@ SCREEN_LOG	?=	0
 SECONDARY_GUEST_MEMORY_SIZE	?=	0x4000000
 # For testing: have the hypervisor move itself there on boot, as it does when its loader tells it to
 TEST_LOAD_ADDRESS	?=	0
+# BOOT_WATCH=1 (SD_SELFTEST builds, consoles): coldboot hang watch, see HotSwap::WatchColdboot. A boot the host doesn't
+# say is up (config item 65130, the boot benchmark does) has its log saved to the SD card and the console reset.
+BOOT_WATCH	?=	0
 
 # Where we live in memory: by default, at the fixed addresses of the platform. On the console, we move to memory
 # the boot chain sets aside at the top of DRAM (see src/hvisor_boot_info.hpp), which survives deep sleep and is
@@ -129,7 +132,8 @@ DEFINES	:=	-DATMOSPHERE -DATMOSPHERE_ARCH_ARM64 $(PLATFORM_DEFINES) -DMAX_GUEST=
 			-DTHERMOSPHERE_DEBUGGER=$(DEBUGGER) -DTHERMOSPHERE_BREAK_ON_BOOT=$(BREAK_ON_BOOT) \
 			-DTHERMOSPHERE_SCREEN_LOG=$(SCREEN_LOG) -DTHERMOSPHERE_TEST_LOAD_ADDRESS=$(TEST_LOAD_ADDRESS) \
 			-DTHERMOSPHERE_SECONDARY_GUEST_MEMORY_SIZE=$(SECONDARY_GUEST_MEMORY_SIZE) \
-			-DTHERMOSPHERE_DMA_WINDOW_SIZE=$(DMA_WINDOW_SIZE) -DTHERMOSPHERE_SD_SELFTEST=$(SD_SELFTEST)
+			-DTHERMOSPHERE_DMA_WINDOW_SIZE=$(DMA_WINDOW_SIZE) -DTHERMOSPHERE_SD_SELFTEST=$(SD_SELFTEST) \
+			-DTHERMOSPHERE_BOOT_WATCH=$(BOOT_WATCH)
 CFLAGS	:= \
 	-g \
 	-fmacro-prefix-map=$(TOPDIR)/src/= \
