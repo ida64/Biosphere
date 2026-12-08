@@ -61,6 +61,7 @@ namespace ams::hvisor::platform {
     constexpr bool IsResumeButtonComboHeld()        { return false; }
     // No emulated device for the primary guest
     constexpr bool WritePrimaryGuestDeviceRegister(uintptr_t, size_t, u32) { return false; }
+    constexpr bool ReadPrimaryGuestDeviceRegister(uintptr_t, size_t, u32 *) { return false; }
     // No screen
     constexpr bool CaptureScreen(Screen &)          { return false; }
     inline std::optional<uintptr_t> GetScreenPage(size_t) { return {}; }

@@ -117,13 +117,6 @@ namespace ams::hvisor::platform {
             // The same, writing a pattern into the booted instance's swap file and reading it back. LiveTestResult.
             static u64 RunLiveWriteTest();
 
-            // The same, saving the primary guest's RAM (at most maxBytes) into that swap file and comparing. LiveTestResult.
-            static u64 RunRamSaveTest(u64 maxBytes);
-
-            // Horizon stopped meanwhile: what the primary guest's RAM holds (zero and uniform pages; LZ4 on 1GB of the
-            // rest, its ratio and speed), into our log. LiveTestResult.
-            static u64 RunRamContentProbe();
-
             // The only core left, in the primary guest's CPU_SUSPEND for deep sleep: wakes the card Horizon put to sleep,
             // reads it, puts it back to sleep, as far as the stage set says (off until then). See the .cpp.
             static void RunSleepEntryTest();

@@ -981,53 +981,116 @@ namespace ams::hvisor::platform {
         }
     }
 
+    namespace {
+
+        constexpr u8 Max77620RtcAddress = 0x68;
+        constexpr u8 RtcInt = 0x00, RtcIntMask = 0x01, RtcUpdate0 = 0x04;
+        constexpr u8 RtcWriteBufferUpdate = 0x01, RtcReadBufferUpdate = 0x10;
+        constexpr u8 Rtc1sInterrupt = 0x10;
+
+        // The PMIC's bus, I2C5, which the wake leaves in reset with its clock off: up for f, then as found afterwards
+        template<typename F>
+        void WithPmicBus(F f)
+        {
+            const uintptr_t car = Car();
+            const u32 rstH = reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H), enbH = reg::Read(car + CLK_RST_CONTROLLER_CLK_OUT_ENB_H);
+            const u32 sourceI2c5 = reg::Read(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5);
+            sd_card_glue::ResetDriverState();
+            EnableI2c5();
+            // As the SD card driver does before its first PMIC access (its I2C driver's state was just reset)
+            constexpr uintptr_t I2c5PhysicalAddress = 0x7000D000;
+            sdmmc::impl::i2c_impl::SetRegisterAddress(sdmmc::impl::i2c_impl::Port_5, dd::QueryIoMapping(I2c5PhysicalAddress, 0x1000));
+            sdmmc::impl::i2c_impl::Initialize(sdmmc::impl::i2c_impl::Port_5);
+
+            f();
+
+            SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, true);
+            reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5, sourceI2c5);
+            SetCarBit(CLK_RST_CONTROLLER_CLK_ENB_H_SET, CLK_RST_CONTROLLER_CLK_ENB_H_CLR, CarI2c5Bit, (enbH & CarI2c5Bit) != 0);
+            SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, (rstH & CarI2c5Bit) != 0);
+            reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H);
+        }
+
+        // -1: not read
+        int ReadPmic(u8 device, u8 reg)
+        {
+            u8 value = 0;
+            return sdmmc::impl::i2c_impl::Query(&value, 1, sdmmc::impl::i2c_impl::Port_5, device, reg) ? value : -1;
+        }
+
+        bool WritePmic(u8 device, u8 reg, u8 value)
+        {
+            return sdmmc::impl::i2c_impl::Send(sdmmc::impl::i2c_impl::Port_5, device, reg, &value, 1);
+        }
+
+        // The RTC's registers go through buffers: what's read is refreshed first, what's written committed after
+        bool UpdateRtcBuffer(u8 which)
+        {
+            const bool sent = WritePmic(Max77620RtcAddress, RtcUpdate0, which);
+            util::WaitMicroSeconds(16'000);
+            return sent;
+        }
+
+        // Horizon's RTC interrupt mask while the deep sleep after a swap has the 1s tick wake it (see EnablePmicRtcTickWake)
+        constinit std::optional<u8> g_savedRtcIntMask = {};
+
+    }
+
     void ClearPmicWakeInterrupts()
     {
         ENSURE(!g_session.active && currentCoreCtx->IsBootCore());
-        constexpr u8 Max77620RtcAddress = 0x68;
-        constexpr u8 OnOffIrq = 0x0B, NvErc = 0x0C, PowerStatus = 0x15, RtcInt = 0x00, RtcIntMask = 0x01;
+        constexpr u8 OnOffIrq = 0x0B, NvErc = 0x0C, PowerStatus = 0x15, IrqTop = 0x05;
+        WithPmicBus([] {
+            // Reading the interrupt registers clears them (not the mask, NVERC nor the power status); the RTC's, its
+            // read buffer refreshed first, as Horizon's boot does (a stale one read clears nothing: its interrupt stays)
+            const int onOffIrq = ReadPmic(Max77620Address, OnOffIrq), nvErc = ReadPmic(Max77620Address, NvErc);
+            const int powerStatus = ReadPmic(Max77620Address, PowerStatus);
+            const bool updated = UpdateRtcBuffer(RtcReadBufferUpdate);
+            const int rtcInt = ReadPmic(Max77620RtcAddress, RtcInt), rtcIntMask = ReadPmic(Max77620RtcAddress, RtcIntMask);
+            const int irqTop = ReadPmic(Max77620Address, IrqTop);
+            DEBUG(
+                "EL2: PMIC wake interrupts cleared: on/off irq 0x%x, nverc 0x%x, power status 0x%x, RTC int 0x%x mask 0x%x (update %d), "
+                "irq top now 0x%x (-1: unread)\n", onOffIrq, nvErc, powerStatus, rtcInt, rtcIntMask, updated, irqTop
+            );
+        });
+    }
 
-        // I2C5, which the wake leaves in reset with its clock off: as found afterwards
-        const uintptr_t car = Car();
-        const u32 rstH = reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H), enbH = reg::Read(car + CLK_RST_CONTROLLER_CLK_OUT_ENB_H);
-        const u32 sourceI2c5 = reg::Read(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5);
-        sd_card_glue::ResetDriverState();
-        EnableI2c5();
-        // As the SD card driver does before its first PMIC access (its I2C driver's state was just reset)
-        constexpr uintptr_t I2c5PhysicalAddress = 0x7000D000;
-        sdmmc::impl::i2c_impl::SetRegisterAddress(sdmmc::impl::i2c_impl::Port_5, dd::QueryIoMapping(I2c5PhysicalAddress, 0x1000));
-        sdmmc::impl::i2c_impl::Initialize(sdmmc::impl::i2c_impl::Port_5);
+    void EnablePmicRtcTickWake()
+    {
+        ENSURE(!g_session.active && currentCoreCtx->IsBootCore());
+        WithPmicBus([] {
+            UpdateRtcBuffer(RtcReadBufferUpdate);
+            const int mask = ReadPmic(Max77620RtcAddress, RtcIntMask);
+            if (mask < 0) {
+                DEBUG("EL2: PMIC RTC: interrupt mask unread, no tick wake\n");
+                return;
+            }
+            g_savedRtcIntMask = static_cast<u8>(mask);
+            const bool written = WritePmic(Max77620RtcAddress, RtcIntMask, static_cast<u8>(mask & ~Rtc1sInterrupt)) &&
+                                 UpdateRtcBuffer(RtcWriteBufferUpdate);
+            DEBUG("EL2: PMIC RTC: the 1s tick wakes the console (interrupt mask 0x%x for now): %d\n", mask & ~Rtc1sInterrupt, written);
+        });
+    }
 
-        // Reading the interrupt registers clears them (not the mask, NVERC nor the power status)
-        const auto read = [](u8 device, u8 reg) -> int {
-            u8 value = 0;
-            return sdmmc::impl::i2c_impl::Query(&value, 1, sdmmc::impl::i2c_impl::Port_5, device, reg) ? value : -1;
-        };
-        const int onOffIrq = read(Max77620Address, OnOffIrq), nvErc = read(Max77620Address, NvErc);
-        const int powerStatus = read(Max77620Address, PowerStatus);
-        // The RTC's registers are read from a buffer, which a read buffer update (RTCUPDATE0.RBUDR) refreshes first, as
-        // Horizon's boot does (a stale one read clears nothing: its interrupt stays up)
-        constexpr u8 RtcUpdate0 = 0x04, RtcReadBufferUpdate = 0x10, IrqTop = 0x05;
-        const bool updated = sdmmc::impl::i2c_impl::Send(sdmmc::impl::i2c_impl::Port_5, Max77620RtcAddress, RtcUpdate0, &RtcReadBufferUpdate, 1);
-        util::WaitMicroSeconds(16'000);
-        const int rtcInt = read(Max77620RtcAddress, RtcInt), rtcIntMask = read(Max77620RtcAddress, RtcIntMask);
-        const int irqTop = read(Max77620Address, IrqTop);
-        DEBUG(
-            "EL2: PMIC wake interrupts cleared: on/off irq 0x%x, nverc 0x%x, power status 0x%x, RTC int 0x%x mask 0x%x (update %d), "
-            "irq top now 0x%x (-1: unread)\n", onOffIrq, nvErc, powerStatus, rtcInt, rtcIntMask, updated, irqTop
-        );
-
-        SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, true);
-        reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5, sourceI2c5);
-        SetCarBit(CLK_RST_CONTROLLER_CLK_ENB_H_SET, CLK_RST_CONTROLLER_CLK_ENB_H_CLR, CarI2c5Bit, (enbH & CarI2c5Bit) != 0);
-        SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, (rstH & CarI2c5Bit) != 0);
-        reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H);
+    bool RestorePmicRtcTickWake()
+    {
+        if (!g_savedRtcIntMask.has_value()) {
+            return false;
+        }
+        WithPmicBus([] {
+            const bool written = WritePmic(Max77620RtcAddress, RtcIntMask, *g_savedRtcIntMask) && UpdateRtcBuffer(RtcWriteBufferUpdate);
+            UpdateRtcBuffer(RtcReadBufferUpdate);
+            const int rtcInt = ReadPmic(Max77620RtcAddress, RtcInt);
+            DEBUG("EL2: PMIC RTC: interrupt mask 0x%x again (%d), its tick's interrupt cleared (0x%x)\n", *g_savedRtcIntMask, written, rtcInt);
+        });
+        g_savedRtcIntMask.reset();
+        return true;
     }
 
     namespace {
 
         // Horizon's wake masks while a deep sleep after a swap has only the power button (see QuietenWakeSources)
-        std::optional<std::array<u32, 2>> g_savedWakeMasks;
+        constinit std::optional<std::array<u32, 2>> g_savedWakeMasks = {};
 
     }
 
@@ -1081,32 +1144,17 @@ namespace ams::hvisor::platform {
             return;
         }
 
-        // The PMIC's registers that reading doesn't clear (its interrupt ones would be gone for Horizon): I2C5 as in
-        // ClearPmicWakeInterrupts, as found afterwards
+        // The PMIC's registers that reading doesn't clear (its interrupt ones would be gone for Horizon)
         constexpr u8 IrqTop = 0x05, IrqTopMask = 0x0D, NvErc = 0x0C, OnOffIrqMask = 0x12, OnOffStatus = 0x15;
-        const uintptr_t car = Car();
-        const u32 rstH = reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H), enbH = reg::Read(car + CLK_RST_CONTROLLER_CLK_OUT_ENB_H);
-        const u32 sourceI2c5 = reg::Read(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5);
-        sd_card_glue::ResetDriverState();
-        EnableI2c5();
-        constexpr uintptr_t I2c5PhysicalAddress = 0x7000D000;
-        sdmmc::impl::i2c_impl::SetRegisterAddress(sdmmc::impl::i2c_impl::Port_5, dd::QueryIoMapping(I2c5PhysicalAddress, 0x1000));
-        sdmmc::impl::i2c_impl::Initialize(sdmmc::impl::i2c_impl::Port_5);
-        const auto read = [](u8 reg) -> int {
-            u8 value = 0;
-            return sdmmc::impl::i2c_impl::Query(&value, 1, sdmmc::impl::i2c_impl::Port_5, Max77620Address, reg) ? value : -1;
-        };
-        const int irqTop = read(IrqTop), irqTopMask = read(IrqTopMask), nvErc = read(NvErc);
-        const int onOffIrqMask = read(OnOffIrqMask), onOffStatus = read(OnOffStatus);
-        DEBUG(
-            "EL2: wake state (%s): PMIC irq top 0x%x mask 0x%x, on/off irq mask 0x%x, on/off status 0x%x, nverc 0x%x (-1: unread)\n",
-            when, irqTop, irqTopMask, onOffIrqMask, onOffStatus, nvErc
-        );
-        SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, true);
-        reg::Write(car + CLK_RST_CONTROLLER_CLK_SOURCE_I2C5, sourceI2c5);
-        SetCarBit(CLK_RST_CONTROLLER_CLK_ENB_H_SET, CLK_RST_CONTROLLER_CLK_ENB_H_CLR, CarI2c5Bit, (enbH & CarI2c5Bit) != 0);
-        SetCarBit(CLK_RST_CONTROLLER_RST_DEV_H_SET, CLK_RST_CONTROLLER_RST_DEV_H_CLR, CarI2c5Bit, (rstH & CarI2c5Bit) != 0);
-        reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H);
+        WithPmicBus([when] {
+            const int irqTop = ReadPmic(Max77620Address, IrqTop), irqTopMask = ReadPmic(Max77620Address, IrqTopMask);
+            const int nvErc = ReadPmic(Max77620Address, NvErc), onOffIrqMask = ReadPmic(Max77620Address, OnOffIrqMask);
+            const int onOffStatus = ReadPmic(Max77620Address, OnOffStatus);
+            DEBUG(
+                "EL2: wake state (%s): PMIC irq top 0x%x mask 0x%x, on/off irq mask 0x%x, on/off status 0x%x, nverc 0x%x (-1: unread)\n",
+                when, irqTop, irqTopMask, onOffIrqMask, onOffStatus, nvErc
+            );
+        });
     }
 
 #if THERMOSPHERE_SD_SELFTEST
@@ -1751,105 +1799,6 @@ namespace ams::hvisor::platform {
         return result;
     }
 
-    /*
-        Saves the primary guest's RAM, from its kernel's start up to what's set aside for us (at most maxBytes of it),
-        into the booted instance's swap file, straight from RAM (the SD controller reads it), then reads it back and
-        compares it with RAM, MB by MB. RAM at pa goes to the file's sector SwapHeaderAreaSize / 512 +
-        (pa - 0x80000000) / 512. Horizon is stopped throughout (see LiveSession), its caches cleaned; devices
-        aren't, and those writing to RAM (USB, audio...) make some MBs differ. For config items 65106 (256MB) and
-        65107 (all of it), see hvisor_traps_smc.cpp.
-    */
-    u64 SdCard::RunRamSaveTest(u64 maxBytes)
-    {
-        // Below the kernel: secure carveouts (warmboot firmware, GPU), not the primary guest's to save
-        constexpr uintptr_t RamStart = 0x80060000;
-        constexpr u32 ChunkSectors = (16u << 20) / SectorSize;
-        constexpr u32 VerifySectors = (1u << 20) / SectorSize;
-
-        ENSURE(!g_session.active);
-        const uintptr_t dmaWindow = GetDmaWindow();
-        if (dmaWindow == 0) {
-            return LiveTestResult_NoDmaWindow;
-        }
-        if (!HotSwap::IsAlternateImageAvailable()) {
-            return LiveTestResult_NoSwapFile;
-        }
-        const HotSwapImageHeader &image = HotSwap::GetAlternateImageHeader();
-        const auto swapFile = image.swapFiles[0];
-        constexpr u32 headerAreaSectors = SwapFileHeader::SwapHeaderAreaSize / SectorSize;
-        const uintptr_t ramEnd = RamStart + std::min<u64>(maxBytes, bootInfo.reservedMemoryAddress - RamStart);
-        if (swapFile.sectorCount < headerAreaSectors + (ramEnd - DramStart) / SectorSize) {
-            return LiveTestResult_NoSwapFile;
-        }
-        const auto fileSectorOf = [&](uintptr_t pa) { return swapFile.sector + headerAreaSectors + static_cast<u32>((pa - DramStart) / SectorSize); };
-
-        LiveSession session;
-        u64 result = session.Begin();
-        u32 failedChunks = 0, mismatches = 0, firstFailedStatus = 0;
-        uintptr_t firstFailedPa = 0, firstMismatchPa = 0;
-        u64 saveUs = 0, verifyUs = 0;
-        if (result == LiveTestResult_Success) {
-            const uintptr_t buffer = GetDmaBufferAddress();
-            // Cacheable, for the comparison to go at the speed of the card, not of uncached reads: the caches are
-            // clean (see LiveSession), and the buffer's lines are dealt with around every transfer
-            MapIdentity(DramStart, ramEnd - DramStart, true);
-            MapIdentity(dmaWindow, bootInfo.dmaWindowSize, true);
-            cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(buffer), VerifySectors * SectorSize);
-            result = CheckSwapFileHeader(session, image, 0, buffer);
-        }
-
-        if (result == LiveTestResult_Success) {
-            const u64 saveStart = GetMicroSeconds();
-            for (uintptr_t pa = RamStart; pa < ramEnd; pa += ChunkSectors * SectorSize) {
-                const u32 count = static_cast<u32>(std::min<uintptr_t>(ChunkSectors * SectorSize, ramEnd - pa) / SectorSize);
-                if (!session.Transfer(fileSectorOf(pa), count, pa, true) && failedChunks++ == 0) {
-                    firstFailedPa = pa;
-                    firstFailedStatus = session.lastStatus;
-                }
-            }
-            saveUs = GetMicroSeconds() - saveStart;
-
-            const uintptr_t buffer = GetDmaBufferAddress();
-            const u64 verifyStart = GetMicroSeconds();
-            for (uintptr_t pa = RamStart; pa < ramEnd; pa += VerifySectors * SectorSize) {
-                const u32 count = static_cast<u32>(std::min<uintptr_t>(VerifySectors * SectorSize, ramEnd - pa) / SectorSize);
-                if (!session.Transfer(fileSectorOf(pa), count, buffer, false)) {
-                    result = LiveTestResult_ReadFailed;
-                    break;
-                }
-                cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(buffer), count * SectorSize);
-                // Both cacheable (see above): plain loads, compared a word at a time
-                const u64 *saved = reinterpret_cast<const u64 *>(buffer), *ram = reinterpret_cast<const u64 *>(pa);
-                bool same = true;
-                for (size_t i = 0; i < count * SectorSize / sizeof(u64) && same; i++) {
-                    same = saved[i] == ram[i];
-                }
-                if (!same && mismatches++ == 0) {
-                    firstMismatchPa = pa;
-                }
-            }
-            verifyUs = GetMicroSeconds() - verifyStart;
-        }
-        if (result == LiveTestResult_Success && failedChunks != 0) {
-            result = LiveTestResult_WriteFailed;
-        }
-        UnmapIdentity();
-        const u64 stoppedUs = session.GetStoppedMicroSeconds();
-        session.End();
-
-        const u64 megabytes = (ramEnd - RamStart) >> 20;
-        const u64 saveRate = saveUs != 0 ? megabytes * 100ul * 1'000'000ul / saveUs : 0;
-        const u64 verifyRate = verifyUs != 0 ? megabytes * 100ul * 1'000'000ul / verifyUs : 0;
-        DEBUG(
-            "EL2: SD RAM save test: result %lu, Horizon stopped %lu us, RAM 0x%lx-0x%lx (%lu MB) to the swap file at sector %u; "
-            "saved in %lu us (%lu.%02lu MB/s), %u 16MB chunks failed (first at 0x%lx, status 0x%x); verified in %lu us "
-            "(%lu.%02lu MB/s), %u MB differ (first at 0x%lx)\n",
-            result, stoppedUs, RamStart, ramEnd, megabytes, swapFile.sector, saveUs, saveRate / 100, saveRate % 100,
-            failedChunks, firstFailedPa, firstFailedStatus, verifyUs, verifyRate / 100, verifyRate % 100, mismatches, firstMismatchPa
-        );
-        return result;
-    }
-
     namespace {
 
         /*
@@ -1966,100 +1915,6 @@ namespace ams::hvisor::platform {
         // Its working memory (cacheable)
         u16 g_lz4Table[1 << Lz4HashLog];
 
-        // Every u64 of the page the same (zero, or a fill pattern)
-        bool IsUniformPage(const u64 *page)
-        {
-            const u64 first = page[0];
-            for (size_t i = 1; i < 0x1000 / sizeof(u64); i++) {
-                if (page[i] != first) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-    }
-
-    u64 SdCard::RunRamContentProbe()
-    {
-        constexpr uintptr_t RamStart = 0x80060000;
-        constexpr size_t Lz4SampleBytes = 1ul << 30;
-        ENSURE(!g_session.active);
-        const uintptr_t dmaWindow = GetDmaWindow();
-        if (dmaWindow == 0) {
-            return LiveTestResult_NoDmaWindow;
-        }
-        const uintptr_t ramEnd = bootInfo.reservedMemoryAddress;
-        if (!GuestPause::StopPrimaryForHypervisor(0)) {
-            return LiveTestResult_CouldNotStop;
-        }
-        MapIdentity(DramStart, ramEnd - DramStart, true);
-        MapIdentity(dmaWindow, bootInfo.dmaWindowSize, true);
-        u8 *const out = reinterpret_cast<u8 *>(GetDmaBufferAddress());
-        u16 *const table = g_lz4Table;
-
-        // Pages: zero, uniform (one u64 repeated, zero included); 64KB blocks and 4MB chunks all zero
-        u64 t = GetMicroSeconds();
-        u64 pages = 0, zeroPages = 0, uniformPages = 0, zeroBlocks = 0, blocks = 0, zeroChunks = 0, chunks = 0;
-        u64 firstPattern = 0, patternPages = 0;
-        bool chunkZero = true, blockZero = true;
-        for (uintptr_t pa = RamStart; pa + 0x1000 <= ramEnd; pa += 0x1000) {
-            const u64 *page = reinterpret_cast<const u64 *>(pa);
-            const bool uniform = IsUniformPage(page);
-            const bool zero = uniform && page[0] == 0;
-            pages++;
-            zeroPages += zero;
-            uniformPages += uniform;
-            if (uniform && !zero) {
-                if (patternPages == 0) {
-                    firstPattern = page[0];
-                }
-                patternPages += page[0] == firstPattern;
-            }
-            blockZero &= zero;
-            chunkZero &= zero;
-            if (((pa + 0x1000) & 0xFFFF) == 0) {
-                blocks++;
-                zeroBlocks += blockZero;
-                blockZero = true;
-            }
-            if (((pa + 0x1000) & 0x3FFFFF) == 0) {
-                chunks++;
-                zeroChunks += chunkZero;
-                chunkZero = true;
-            }
-        }
-        const u64 scanUs = GetMicroSeconds() - t;
-
-        // LZ4 over the first Lz4SampleBytes of what isn't zero, 64KB at a time (the zero pages in a block go with it)
-        t = GetMicroSeconds();
-        u64 lz4In = 0, lz4Out = 0, lz4Incompressible = 0;
-        for (uintptr_t pa = util::AlignUp(RamStart, Lz4MaxBlock); pa + Lz4MaxBlock <= ramEnd && lz4In < Lz4SampleBytes; pa += Lz4MaxBlock) {
-            const u8 *block = reinterpret_cast<const u8 *>(pa);
-            bool zero = true;
-            for (size_t i = 0; i < Lz4MaxBlock && zero; i += 0x1000) {
-                zero = IsUniformPage(reinterpret_cast<const u64 *>(block + i)) && *reinterpret_cast<const u64 *>(block + i) == 0;
-            }
-            if (zero) {
-                continue;
-            }
-            const size_t size = Lz4Compress(block, Lz4MaxBlock, out, Lz4MaxBlock, table);
-            lz4In += Lz4MaxBlock;
-            lz4Out += size != 0 ? size : Lz4MaxBlock;
-            lz4Incompressible += size == 0;
-        }
-        const u64 lz4Us = GetMicroSeconds() - t;
-
-        UnmapIdentity();
-        GuestPause::ReleasePrimaryFromHypervisor();
-
-        DEBUG("EL2: RAM probe: %lu MB, scanned in %lu ms: zero pages %lu of %lu (%lu MB), uniform %lu, pattern 0x%lx x%lu\n",
-              (ramEnd - RamStart) >> 20, scanUs / 1000, zeroPages, pages, (zeroPages * 0x1000) >> 20, uniformPages, firstPattern, patternPages);
-        DEBUG("EL2: RAM probe: zero 64KB blocks %lu of %lu, zero 4MB chunks %lu of %lu\n", zeroBlocks, blocks, zeroChunks, chunks);
-        DEBUG("EL2: RAM probe: LZ4 on %lu MB of nonzero 64KB blocks: %lu MB out (%lu%%), %lu incompressible, %lu ms (%lu MB/s)\n",
-              lz4In >> 20, lz4Out >> 20, lz4In != 0 ? lz4Out * 100 / lz4In : 0, lz4Incompressible, lz4Us / 1000,
-              lz4Us != 0 ? (lz4In >> 20) * 1'000'000 / lz4Us : 0);
-        return LiveTestResult_Success;
     }
 
     namespace {
@@ -2098,9 +1953,10 @@ namespace ams::hvisor::platform {
 
         /*
             The RAM round trip (SleepEntryTestStage_RoundTrip*): the primary guest's RAM from its kernel's start up to
-            what's set aside for us (at most maxBytes of it) goes into the booted instance's swap file (as
-            RunRamSaveTest lays it out), gets overwritten with a pattern, comes back from the file, and has to match
-            what it was (a checksum per 16MB, taken before). RAM is only overwritten once all of it is saved.
+            what's set aside for us (at most maxBytes of it) goes into the booted instance's swap file (RAM at pa to the
+            file's sector SwapHeaderAreaSize / 512 + (pa - 0x80000000) / 512), gets overwritten with a pattern, comes
+            back from the file, and has to match what it was (a checksum per 16MB, taken before). RAM is only
+            overwritten once all of it is saved.
         */
         constexpr uintptr_t GuestRamStart = 0x80060000; // below: secure carveouts (warmboot firmware...), not Horizon's
         constexpr size_t RoundTripChunkSize = 16 << 20;

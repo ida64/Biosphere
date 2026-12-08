@@ -96,6 +96,13 @@ namespace ams::hvisor {
             static void NoteDeviceWrite(uintptr_t address, size_t size, u32 value);
             static void NoteDeviceWriteDone(uintptr_t address, u64 ticks);
 
+            // The power key lie: the primary guest's writes and reads of I2C5's registers (the PMIC's bus; offset in the
+            // controller), trapped (see the platform's stage 2). After a swap's auto-wake (see OnSystemSuspend), a resumed
+            // instance's first reads of the PMIC's interrupt status (top level, on/off) say its power key was pressed:
+            // Horizon only wakes up fully on that (else, a background wake: the screen stays off).
+            static void NotePmicBusWrite(uintptr_t offset, u32 value);
+            static u32 FilterPmicBusRead(uintptr_t offset, u32 value);
+
             // For the primary guest's secure monitor calls (smcId: the immediate; functionId with bits 8-15 cleared,
             // as the trap handler has it): while the other instance runs,
             // answers what the secure monitor, configured for the booted one, would get wrong, i.e. what it says

@@ -52,6 +52,8 @@
             bool WritePrimaryGuestDeviceRegister(uintptr_t address, size_t size, u32 value);
                 A write of the primary guest which its stage 2 traps, to [address, address + size) (physical,
                 size 1, 2 or 4): returns whether the platform handled it (a device of the primary guest's it watches).
+            bool ReadPrimaryGuestDeviceRegister(uintptr_t address, size_t size, u32 *outValue);
+                The same for a read: returns whether the platform handled it (*outValue: what the guest reads).
             bool IsResumeButtonComboHeld();
                 Whether the user is holding the buttons which resume the primary guest when it is paused
                 (see GuestPause).

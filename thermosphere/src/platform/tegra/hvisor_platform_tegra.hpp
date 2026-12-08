@@ -64,6 +64,10 @@ namespace ams::hvisor::platform {
     bool IsPrimaryGuestRam(uintptr_t address, size_t size);
     bool IsResumeButtonComboHeld();
     bool WritePrimaryGuestDeviceRegister(uintptr_t address, size_t size, u32 value);
+    bool ReadPrimaryGuestDeviceRegister(uintptr_t address, size_t size, u32 *outValue);
+    // Hot swap development aid: the primary guest's reads of I2C5 (the PMIC's bus) trapped (see HotSwap::FilterPmicBusRead)
+    // or not (as on boot)
+    void SetPmicBusReadsTrapped(bool trapped);
     bool CaptureScreen(Screen &screen);
     std::optional<uintptr_t> GetScreenPage(size_t offset);
 
@@ -96,6 +100,15 @@ namespace ams::hvisor::platform {
     */
     void QuietenWakeSources();
     void RestoreWakeSources();
+
+    /*
+        Tegra (Nintendo) only, boot core, nothing of the SD card's in use. For the deep sleep after a swap: the PMIC's RTC
+        interrupts every second (its 1s tick unmasked), which wakes the console right away (see HotSwap); on wake,
+        RestorePmicRtcTickWake puts Horizon's RTC interrupt mask back and clears the tick's interrupt (whether there was
+        anything to put back).
+    */
+    void EnablePmicRtcTickWake();
+    bool RestorePmicRtcTickWake();
 
     /*
         Tegra (Nintendo) only, boot core. Every pin's pinmux and pad configuration and the GPIO controllers' configuration,

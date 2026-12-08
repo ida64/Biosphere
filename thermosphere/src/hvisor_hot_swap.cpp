@@ -218,6 +218,24 @@ namespace ams::hvisor {
         I2cPacket g_i2cPackets[6];
         Spinlock g_deviceLogLock;
 
+        // See NotePmicBusWrite: the packet on its way (its headers, its payload's first byte), the register of the last
+        // write to the PMIC, the register of the PMIC read in flight; what's been said since it was armed
+        struct PowerKeyLie {
+            bool armed;
+            bool irqTopSaid, onOffIrqSaid;
+            u32 words[3];
+            u32 count;
+            u8 firstPayloadByte;
+            u8 lastRegister;
+            std::optional<u8> pendingRead;
+        };
+        constinit PowerKeyLie g_powerKeyLie = {};
+        Spinlock g_powerKeyLieLock;
+        constexpr uintptr_t I2cTxPacketFifo = 0x50, I2cRxFifo = 0x54;
+        constexpr u8 PmicAddress = 0x3C, PmicIrqTop = 0x05, PmicOnOffIrq = 0x0B;
+        // The on/off block's interrupt; its power key (EN0) going down and up again: a press and its release
+        constexpr u8 IrqTopOnOff = 0x02, OnOffIrqPowerKey = 0x0C;
+
         // A core taking no interrupt for this long while the other instance boots: logged when it takes one again
         constexpr u64 InterruptGapMs = 300;
 
@@ -471,6 +489,9 @@ namespace ams::hvisor {
                 // lines (in the dark as well) when the sleep they were told about takes this long
                 if (currentCoreCtx->IsBootCore()) {
                     platform::ClearPmicWakeInterrupts();
+                    // The next instance right away, though: the RTC's tick wakes the console in a second, which it takes
+                    // for a press of its power key (see NotePmicBusWrite)
+                    platform::EnablePmicRtcTickWake();
                 } else {
                     DEBUG("EL2: hot swap: deep sleep on core %u, PMIC wake interrupts left\n", currentCoreCtx->GetCoreId());
                 }
@@ -496,7 +517,19 @@ namespace ams::hvisor {
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
         platform::LogWakeState(action == WakeAction::None ? "woke" : "woke, swapping", true);
         platform::RestoreWakeSources();
+        const bool autoWake = platform::RestorePmicRtcTickWake();
+#else
+        constexpr bool autoWake = false;
 #endif
+        {
+            std::scoped_lock lk{g_powerKeyLieLock};
+            if (g_powerKeyLie.armed) {
+                g_powerKeyLie.armed = false;
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+                platform::SetPmicBusReadsTrapped(false);
+#endif
+            }
+        }
         if (action == WakeAction::None) {
             return {};
         }
@@ -513,6 +546,14 @@ namespace ams::hvisor {
             platform::SdCommandProxy::Reset();
 #endif
             g_replayPending = !std::exchange(g_skipReplays, false);
+            // Woken up by us: as by its power key
+            if (autoWake) {
+                std::scoped_lock lk{g_powerKeyLieLock};
+                g_powerKeyLie = PowerKeyLie{.armed = true};
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+                platform::SetPmicBusReadsTrapped(true);
+#endif
+            }
             DEBUG(
                 "EL2: hot swap: instance %u comes back at 0x%lx (x0 0x%lx), its secure monitor calls redone %s\n",
                 RunningInstance(), state.resumeEntrypoint, state.resumeArgument, g_replayPending ? "at its first one" : "NOT"
@@ -525,6 +566,7 @@ namespace ams::hvisor {
             g_alternateBootStartTicks = GetTicks();
             g_alternateLogSaved = false;
             g_alternateSmcsLogged = 0;
+            g_deviceWritesLogged = 0;
             g_alternateRandomSmcs = 0;
             g_lastGicSample = 0;
             for (u32 core = 0; core < MAX_CORE; core++) {
@@ -667,6 +709,10 @@ namespace ams::hvisor {
             // Its FIFO, interrupt and configuration bookkeeping, around every packet: nothing to tell
             return;
         }
+        // A resume: only its I2C traffic (what it reads from the PMIC on its way back)
+        if (!i2c.has_value() && !g_watchingFreshBoot) {
+            return;
+        }
         if (i2c.has_value()) {
             /*
                 A packet: generic header (protocol...), payload size - 1, I2C header (bits 9:0 the slave address as on
@@ -726,6 +772,71 @@ namespace ams::hvisor {
         if (us >= 1000) {
             DEBUG("EL2: core %u: device write to 0x%lx took %lu us\n", currentCoreCtx->GetCoreId(), address, us);
         }
+    }
+
+    void HotSwap::NotePmicBusWrite(uintptr_t offset, u32 value)
+    {
+        if (offset != I2cTxPacketFifo) {
+            return;
+        }
+
+        // A packet, as in NoteDeviceWrite: generic header, payload size - 1, I2C header (bits 9:0 the slave address as on
+        // the bus, bit 19 a read), then for a write the payload, 4 bytes a word (a register write: its first byte)
+        std::scoped_lock lk{g_powerKeyLieLock};
+        PowerKeyLie &lie = g_powerKeyLie;
+        if (lie.count < std::size(lie.words)) {
+            lie.words[lie.count] = value;
+        } else if (lie.count == std::size(lie.words)) {
+            lie.firstPayloadByte = static_cast<u8>(value);
+        }
+        lie.count++;
+        if (lie.count < std::size(lie.words)) {
+            return;
+        }
+        const u32 bytes = lie.words[1] + 1;
+        const bool read = (lie.words[2] & BIT(19)) != 0;
+        const u32 total = std::size(lie.words) + (read ? 0 : (bytes + 3) / 4);
+        if (lie.count < total) {
+            return;
+        }
+        if (((lie.words[2] & 0x3FF) >> 1) == PmicAddress) {
+            if (read) {
+                lie.pendingRead = bytes == 1 ? std::optional<u8>{lie.lastRegister} : std::nullopt;
+            } else {
+                lie.lastRegister = lie.firstPayloadByte;
+            }
+        }
+        lie.count = 0;
+    }
+
+    u32 HotSwap::FilterPmicBusRead(uintptr_t offset, u32 value)
+    {
+        if (offset != I2cRxFifo) {
+            return value;
+        }
+
+        std::scoped_lock lk{g_powerKeyLieLock};
+        PowerKeyLie &lie = g_powerKeyLie;
+        const std::optional<u8> reg = std::exchange(lie.pendingRead, std::nullopt);
+        if (!lie.armed || !reg.has_value()) {
+            return value;
+        }
+        if (*reg == PmicIrqTop && !lie.irqTopSaid) {
+            lie.irqTopSaid = true;
+            DEBUG("EL2: hot swap: PMIC interrupts read: 0x%x, said 0x%x (its power key)\n", value & 0xFF, IrqTopOnOff);
+            value = (value & ~0xFFu) | IrqTopOnOff;
+        } else if (*reg == PmicOnOffIrq && !lie.onOffIrqSaid) {
+            lie.onOffIrqSaid = true;
+            DEBUG("EL2: hot swap: PMIC on/off interrupts read: 0x%x, said 0x%x (its power key)\n", value & 0xFF, OnOffIrqPowerKey);
+            value = (value & ~0xFFu) | OnOffIrqPowerKey;
+        }
+        if (lie.irqTopSaid && lie.onOffIrqSaid) {
+            lie.armed = false;
+#if defined(PLATFORM_TEGRA_T210_NINTENDO)
+            platform::SetPmicBusReadsTrapped(false);
+#endif
+        }
+        return value;
     }
 
     void HotSwap::SampleAlternateBoot(const ExceptionStackFrame *frame, u32 irqId)

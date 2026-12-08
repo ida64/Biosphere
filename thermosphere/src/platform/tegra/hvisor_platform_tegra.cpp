@@ -114,19 +114,29 @@ namespace ams::hvisor::platform {
             Hot swap development aid: the I2C controllers (I2C1-4: charger, fuel gauge...; I2C5/6: the PMIC, the CPU and
             GPU regulators) and CL-DVFS, in the SD controllers' 2MB block, and the clock and reset controller: read only
             as well, the writes trapped, seen by HotSwap::NoteDeviceWrite and passed on as they were (how long each took
-            too: a device whose clock is off stalls the bus).
+            too: a device whose clock is off stalls the bus). I2C5's reads are trapped too while HotSwap says (see
+            SetPmicBusReadsTrapped): what a resumed instance reads from the PMIC may be its (see FilterPmicBusRead).
         */
         struct WatchedPage {
             uintptr_t physicalAddress;
             uintptr_t va;
         };
+        constexpr uintptr_t I2c5PhysicalAddress = 0x7000D000;
         constinit WatchedPage g_watchedPages[] = {
             {0x7000C000, 0},
-            {0x7000D000, 0},
+            {I2c5PhysicalAddress, 0},
             {0x70110000, 0},
             {CarPhysicalAddress, 0},
         };
         constexpr bool WatchDevices = THERMOSPHERE_SD_SELFTEST != 0;
+        // The first trapped reads since they were (see SetPmicBusReadsTrapped), logged
+        constexpr u32 MaxTrappedReadsLogged = 40;
+        constinit u32 g_trappedReadsLogged = 0;
+
+        bool IsI2c5Register(uintptr_t address)
+        {
+            return (address & ~0xFFul) == I2c5PhysicalAddress;
+        }
 
         bool WriteWatchedPage(uintptr_t address, size_t size, u32 value)
         {
@@ -135,6 +145,9 @@ namespace ams::hvisor::platform {
                     continue;
                 }
                 HotSwap::NoteDeviceWrite(address, size, value);
+                if (IsI2c5Register(address)) {
+                    HotSwap::NotePmicBusWrite(address & 0xFF, value);
+                }
                 const uintptr_t va = page.va + (address & 0xFFF);
                 const u64 start = THERMOSPHERE_GET_SYSREG(cntpct_el0);
                 if (size == 1) {
@@ -149,6 +162,31 @@ namespace ams::hvisor::platform {
                 cpu::dsbSy();
                 static_cast<void>(*reinterpret_cast<volatile u32 *>(va & ~0xFFul));
                 HotSwap::NoteDeviceWriteDone(address, THERMOSPHERE_GET_SYSREG(cntpct_el0) - start);
+                return true;
+            }
+            return false;
+        }
+
+        bool ReadWatchedPage(uintptr_t address, size_t size, u32 *outValue)
+        {
+            for (const WatchedPage &page : g_watchedPages) {
+                if (page.physicalAddress != I2c5PhysicalAddress || (address & ~0xFFFul) != page.physicalAddress ||
+                    (address & 0xFFF) + size > 0x1000) {
+                    continue;
+                }
+                const uintptr_t va = page.va + (address & 0xFFF);
+                u32 value;
+                if (size == 1) {
+                    value = *reinterpret_cast<volatile u8 *>(va);
+                } else if (size == 2) {
+                    value = *reinterpret_cast<volatile u16 *>(va);
+                } else {
+                    value = *reinterpret_cast<volatile u32 *>(va);
+                }
+                if (__atomic_fetch_add(&g_trappedReadsLogged, 1, __ATOMIC_RELAXED) < MaxTrappedReadsLogged) {
+                    DEBUG("EL2: core %u: read 0x%lx (%lu): 0x%x\n", currentCoreCtx->GetCoreId(), address, size, value);
+                }
+                *outValue = IsI2c5Register(address) ? HotSwap::FilterPmicBusRead(address & 0xFF, value) : value;
                 return true;
             }
             return false;
@@ -418,6 +456,30 @@ namespace ams::hvisor::platform {
     bool WritePrimaryGuestDeviceRegister(uintptr_t address, size_t size, u32 value)
     {
         return SdCommandProxy::HandleWrite(address, size, value) || (WatchDevices && WriteWatchedPage(address, size, value));
+    }
+
+    bool ReadPrimaryGuestDeviceRegister(uintptr_t address, size_t size, u32 *outValue)
+    {
+        return WatchDevices && ReadWatchedPage(address, size, outValue);
+    }
+
+    void SetPmicBusReadsTrapped(bool trapped)
+    {
+        if constexpr (WatchDevices) {
+            // Its page's stage 2 entry (see ConfigureStage2): no access or read only, the TLBs told
+            constexpr uintptr_t sdmmcBlock = SdCommandProxy::RegistersPhysicalAddress & ~(Stage2L2Builder::blockSize - 1);
+            static_assert((I2c5PhysicalAddress & ~(Stage2L2Builder::blockSize - 1)) == sdmmcBlock);
+            volatile u64 &entry = g_vttblL3Sdmmc[(I2c5PhysicalAddress - sdmmcBlock) / 0x1000];
+            entry = (entry & ~static_cast<u64>(cpu::MMU_S2AP_RW)) | (trapped ? cpu::MMU_S2AP_NONE : cpu::MMU_S2AP_RO);
+            DEBUG("EL2: I2C5 reads trapped: %d\n", trapped ? 1 : 0);
+            if (trapped) {
+                __atomic_store_n(&g_trappedReadsLogged, 0, __ATOMIC_RELAXED);
+            }
+            cpu::dsbSy();
+            cpu::TlbInvalidateEl1Stage12();
+            cpu::dsbSy();
+            cpu::isb();
+        }
     }
 
     GuestConfig GetSecondaryGuestConfig(u32 id)

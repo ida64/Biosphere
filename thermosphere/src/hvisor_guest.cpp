@@ -185,14 +185,13 @@ namespace ams::hvisor {
 
     bool Guest::ReadDeviceRegister(uintptr_t ipa, size_t size, u32 *outValue)
     {
-        static_cast<void>(size);
-
         if (!IsPrimary() && (ipa & ~0xFFFul) == m_config.consoleIpa) {
             *outValue = m_console.ReadRegister(ipa & 0xFFF);
             return true;
         }
 
-        return false;
+        // The primary guest sees physical addresses
+        return IsPrimary() && platform::ReadPrimaryGuestDeviceRegister(ipa, size, outValue);
     }
 
     bool Guest::WriteDeviceRegister(uintptr_t ipa, size_t size, u32 value)
