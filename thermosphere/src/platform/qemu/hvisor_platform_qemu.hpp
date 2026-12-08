@@ -51,6 +51,7 @@ namespace ams::hvisor::platform {
     void InitializeUart(u32 id, u32 baudRate, u32 flags);
 
     uintptr_t ConfigureStage2();
+    u64 *GetPrimaryStage2Table(uintptr_t pa);
     GuestConfig GetSecondaryGuestConfig(u32 id);
     // The secondary guests always exist here. What they run is loaded along with the primary guest's kernel,
     // through semihosting (see hvisor_main.cpp), as we're only ever run under a debugger.

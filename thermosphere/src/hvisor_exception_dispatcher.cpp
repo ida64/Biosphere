@@ -23,6 +23,7 @@
 #include "hvisor_guest_timers.hpp"
 #include "hvisor_memory_map.hpp"
 #include "hvisor_scheduler.hpp"
+#include "hvisor_stage2_views.hpp"
 
 #include "traps/hvisor_traps_data_abort.hpp"
 #include "traps/hvisor_traps_hvc.hpp"
@@ -167,6 +168,9 @@ namespace ams::hvisor {
                 // until there is something to run: the debugger may pause us in the meantime.
                 Scheduler::Reschedule(frame);
             } while (currentCoreCtx->WasPaused());
+
+            // What per-process views of the guest's memory need trapped (see Stage2Views)
+            Stage2Views::SyncTraps();
 
             // Virtual counter, timers
             currentCoreCtx->GetCurrentVCpu()->PrepareToRun(frame);

@@ -17,6 +17,7 @@
 #include "hvisor_vcpu.hpp"
 #include "hvisor_guest.hpp"
 #include "hvisor_core_context.hpp"
+#include "hvisor_stage2_views.hpp"
 #include "hvisor_irq_manager.hpp"
 
 #include "cpu/hvisor_cpu_instructions.hpp"
@@ -217,8 +218,9 @@ namespace ams::hvisor {
         m_currentFrame = frame;
         m_loaded = true;
 
-        // Stage 2 translation tables. TLB entries are tagged with the VMID, there's nothing to flush.
-        THERMOSPHERE_SET_SYSREG(vttbr_el2, m_guest->GetVttbr());
+        // Stage 2 translation tables (the primary guest's: maybe a view of them, see Stage2Views). TLB entries are
+        // tagged with the VMID, there's nothing to flush.
+        THERMOSPHERE_SET_SYSREG(vttbr_el2, Stage2Views::GetVttbr(*m_guest));
 
         u64 hcr = THERMOSPHERE_GET_SYSREG(hcr_el2) & ~cpu::HCR_VSE;
         THERMOSPHERE_SET_SYSREG(hcr_el2, m_pendingVirtualSError ? hcr | cpu::HCR_VSE : hcr);

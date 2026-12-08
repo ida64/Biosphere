@@ -18,6 +18,7 @@
 #include "../hvisor_core_context.hpp"
 #include "../hvisor_guest.hpp"
 #include "../hvisor_guest_timers.hpp"
+#include "../hvisor_stage2_views.hpp"
 #include "../cpu/hvisor_cpu_caches.hpp"
 
 using namespace ams::hvisor;
@@ -100,8 +101,9 @@ namespace {
             }
 
             default: {
-                // We shouldn't have trapped on other registers other than debug regs
-                // and we want the latter as RA0/WI
+                // The stage 1 registers and TLB maintenance trapped for per-process views (see Stage2Views); else
+                // only debug registers, which we want as RAZ/WI
+                static_cast<void>(Stage2Views::HandleSystemRegisterWrite(normalizedIss, val));
                 break;
             }
         }

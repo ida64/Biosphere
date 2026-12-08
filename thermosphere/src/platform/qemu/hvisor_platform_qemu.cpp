@@ -132,4 +132,14 @@ namespace ams::hvisor::platform {
         return Va2Pa(g_vttblL1);
     }
 
+    u64 *GetPrimaryStage2Table(uintptr_t pa)
+    {
+        for (u64 *table : {g_vttblL1, g_vttblL2Mmio, g_vttblL3Gic}) {
+            if (cpu::Va2Pa(table) == pa) {
+                return table;
+            }
+        }
+        return nullptr;
+    }
+
 }

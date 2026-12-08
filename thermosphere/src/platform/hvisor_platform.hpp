@@ -38,6 +38,9 @@
             uintptr_t ConfigureStage2();
                 Builds (boot core only) the stage 2 translation tables of the primary guest, returns their
                 physical address. Interrupts must be masked.
+            u64 *GetPrimaryStage2Table(uintptr_t pa);
+                One of those tables (any level), by its physical address; nullptr if none of them is there.
+                Interrupts must be masked.
             GuestConfig GetSecondaryGuestConfig(u32 id);
                 Describes secondary guest number id (1 <= id < MAX_GUEST), see hvisor_guest_config.hpp.
                 Putting what the guest runs in its memory is up to the platform (or the boot chain) as well.

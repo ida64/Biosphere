@@ -22,6 +22,7 @@
 #include "../hvisor_guest_display.hpp"
 #include "../hvisor_guest_pause.hpp"
 #include "../hvisor_hot_swap.hpp"
+#include "../hvisor_stage2_views.hpp"
 #include "../hvisor_memory_map.hpp"
 #include "../cpu/hvisor_cpu_caches.hpp"
 #include "../cpu/hvisor_cpu_sysreg_general.hpp"
@@ -186,6 +187,11 @@ namespace ams::hvisor::traps {
             GuestPause::HandleCall(frame, caller, funcId);
             frame->SkipInstruction(4);
             return;
+        } else if (caller.IsPrimary() && Stage2Views::IsViewsFunction(funcId)) {
+            // Per-process views of the primary guest's memory (see hvisor_stage2_views.hpp)
+            Stage2Views::HandleCall(frame, funcId);
+            frame->SkipInstruction(4);
+            return;
         } else if (caller.IsPrimary() && HotSwap::IsHotSwapFunction(funcId)) {
             // From the code we put into FS and the kernel (see hvisor_hot_swap.hpp)
             HotSwap::HandleCall(frame, funcId);
@@ -301,6 +307,7 @@ namespace ams::hvisor::traps {
                 // CPU_SUSPEND
                 // Power level 2 (the system's): deep sleep, all of Horizon's devices put to sleep, this core the last one
                 if (((frame->ReadRegister(1) >> 24) & 3) == 2) {
+                    Stage2Views::Reset();
                     HotSwap::OnSystemSuspend(frame);
                 }
                 CpuSuspendHook(frame, 2);

@@ -51,6 +51,7 @@ namespace ams::hvisor::platform {
     void InitializeUart(u32 id, u32 baudRate, u32 flags);
 
     uintptr_t ConfigureStage2();
+    u64 *GetPrimaryStage2Table(uintptr_t pa);
 
     /*
         The memory of the secondary guests is set aside by the boot chain (see BootInfo), at the top of DRAM.

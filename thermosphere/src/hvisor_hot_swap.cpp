@@ -1208,8 +1208,8 @@ namespace ams::hvisor {
                 const u64 chunk = frame->ReadRegister(1);
                 std::memcpy(tag, &chunk, sizeof(u64));
                 DEBUG(
-                    "EL2: hot swap: ams.mitm: %s 0x%lx 0x%lx 0x%lx\n", tag, frame->ReadRegister(2), frame->ReadRegister(3),
-                    frame->ReadRegister(4)
+                    "EL2: note from process %lu: %s 0x%lx 0x%lx 0x%lx\n", THERMOSPHERE_GET_SYSREG(contextidr_el1) & 0xFFFFFFFFul, tag,
+                    frame->ReadRegister(2), frame->ReadRegister(3), frame->ReadRegister(4)
                 );
                 break;
             }

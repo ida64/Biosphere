@@ -125,8 +125,8 @@ namespace ams::hvisor {
                     - SleepRequest: x0 = 0xC6000014, from ams.mitm (its bpc mitm, see there), which polls it: returns
                                   x1 = 1 once after the guest menu chose to switch (the power button to press for
                                   Horizon: it sleeps, and the instances switch), else 0.
-                    - Note:       x0 = 0xC6000015, from ams.mitm: x1 = up to 8 characters, x2 to x4 = values, for our
-                                  log.
+                    - Note:       x0 = 0xC6000015, from any process (ams.mitm, development aids): x1 = up to 8
+                                  characters, x2 to x4 = values, for our log (with the process' id).
                 Whether hot swap is on, FS asks with configuration item HotSwapConfigItem (bit 0 of the answer).
             */
             static constexpr u32 FsSleepFunctionId    = 0xC6000010;
