@@ -16,18 +16,33 @@
 #include <stratosphere.hpp>
 #include "bpc_mitm_service.hpp"
 #include "bpc_ams_power_utils.hpp"
+#include "bpc_power_button.hpp"
 
 namespace ams::mitm::bpc {
 
     Result BpcMitmService::RebootSystem() {
-        R_UNLESS(bpc::IsRebootManaged(), sm::mitm::ResultShouldForwardToSession());
+        R_UNLESS(!IsPowerButtonClient(m_client_info), sm::mitm::ResultShouldForwardToSession());
+        R_UNLESS(bpc::IsRebootManaged(),             sm::mitm::ResultShouldForwardToSession());
         bpc::RebootSystem();
         R_SUCCEED();
     }
 
     Result BpcMitmService::ShutdownSystem() {
+        R_UNLESS(!IsPowerButtonClient(m_client_info), sm::mitm::ResultShouldForwardToSession());
         bpc::ShutdownSystem();
         R_SUCCEED();
+    }
+
+    Result BpcMitmService::GetPowerEvent(sf::OutCopyHandle out, u32 target) {
+        R_RETURN(bpc::GetEvent(out, 5, target, m_forward_service.get()));
+    }
+
+    Result BpcMitmService::GetPowerButtonEvent(sf::OutCopyHandle out, u32 target) {
+        R_RETURN(bpc::GetEvent(out, 7, target, m_forward_service.get()));
+    }
+
+    Result BpcMitmService::GetPowerButton(sf::Out<bool> out) {
+        R_RETURN(bpc::GetPowerButton(out, m_forward_service.get()));
     }
 
 }

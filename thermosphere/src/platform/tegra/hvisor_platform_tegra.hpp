@@ -81,6 +81,9 @@ namespace ams::hvisor::platform {
     };
     u32 ReadMenuButtons();
     bool IsVolumeDownHeld();
+    // Tegra (Nintendo) only, hot swap: the panel's backlight off now (its enable pin; Horizon's display driver turns it
+    // back on, on wake or boot)
+    void TurnBacklightOff();
 
     /*
         Tegra (Nintendo) only, hot swap, the primary guest stopped while its I2C5 driver is between transfers (see

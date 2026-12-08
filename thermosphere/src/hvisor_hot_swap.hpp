@@ -122,17 +122,24 @@ namespace ams::hvisor {
                     - FreeMemory: x0 = 0xC6000013, from the kernel on its way to deep sleep, the other cores off: x1 =
                                   physical address of a bitmap, bit N set when the x3 bytes at x2 + N * x3 are free (their
                                   contents don't matter), x4 = its number of bits. For that sleep only.
+                    - SleepRequest: x0 = 0xC6000014, from ams.mitm (its bpc mitm, see there), which polls it: returns
+                                  x1 = 1 once after the guest menu chose to switch (the power button to press for
+                                  Horizon: it sleeps, and the instances switch), else 0.
+                    - Note:       x0 = 0xC6000015, from ams.mitm: x1 = up to 8 characters, x2 to x4 = values, for our
+                                  log.
                 Whether hot swap is on, FS asks with configuration item HotSwapConfigItem (bit 0 of the answer).
             */
             static constexpr u32 FsSleepFunctionId    = 0xC6000010;
             static constexpr u32 FsWakeFunctionId     = 0xC6000011;
             static constexpr u32 LogFunctionId        = 0xC6000012;
             static constexpr u32 FreeMemoryFunctionId = 0xC6000013;
+            static constexpr u32 SleepRequestFunctionId = 0xC6000014;
+            static constexpr u32 NoteFunctionId       = 0xC6000015;
             static constexpr u64 HotSwapConfigItem = 65103;
 
             static bool IsHotSwapFunction(u32 functionId)
             {
-                return functionId >= FsSleepFunctionId && functionId <= FreeMemoryFunctionId;
+                return functionId >= FsSleepFunctionId && functionId <= NoteFunctionId;
             }
 
             static void HandleCall(ExceptionStackFrame *frame, u32 functionId);

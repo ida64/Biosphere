@@ -114,6 +114,8 @@ namespace ams::hvisor {
         // What happens at the next wake (decided at the deep sleep's start, see OnSystemSuspend)
         enum class WakeAction { None, StartOther, ResumeOther, ResumeSelf };
         bool g_swapArmed;
+        // The guest menu chose to switch: a press of the power button for Horizon, through ams.mitm (see SleepRequest)
+        std::atomic<bool> g_sleepRequested;
         // Development aid: the next swap is the running instance's own (see ArmSelfSwap): 0 none, else a SelfSwapMode
         u32 g_selfSwapMode;
         bool g_resumeLogPending; // development aid: our log to the SD card once the resumed instance's FS is back
@@ -221,7 +223,8 @@ namespace ams::hvisor {
 
         // See NotePmicBusWrite: the packet on its way (its headers, its payload's first byte), the register of the last
         // write to the PMIC, the register of the PMIC read in flight, whether the bus's reads are trapped for it; what's
-        // been said since it was armed
+        // been said since it was armed; whether the next on/off interrupts read is a release of the power key's ours to
+        // say (see FilterPmicBusRead)
         struct PowerKeyLie {
             bool armed;
             bool irqTopSaid, onOffIrqSaid;
@@ -450,6 +453,8 @@ namespace ams::hvisor {
         state.resumeEntrypoint = frame->ReadRegister(2);
         state.resumeArgument = frame->ReadRegister(3);
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        // The RAM swap's crew, started with the free memory report (see HandleCall), off before the deep sleep goes on
+        ON_SCOPE_EXIT { platform::SdCard::StopConveyorCrew(); };
         platform::LogWakeState("going to sleep", false);
         if (g_fsSleepWatchdog) {
             platform::SetWatchdog(0);
@@ -848,17 +853,21 @@ namespace ams::hvisor {
 
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
         // Its power key pressed with volume down held: the guest menu instead (see GuestMenu), Horizon stopped in the
-        // middle of this very read. The other instance chosen: the press goes through, Horizon sleeps and the instances
-        // switch (see ArmSwap); else it never happened. Either way, what the menu's own presses left in the PMIC goes.
+        // middle of this very read; what the menu's presses left in the PMIC goes, so the menu never happened to it.
+        // The other instance chosen (the switch armed, see ArmSwap): a press of the power button for Horizon, as its
+        // power button service tells it (ams.mitm's bpc mitm asks us, see SleepRequest); Horizon sleeps and the
+        // instances switch. (Horizon, awake, ignores power key presses said through the PMIC's registers alone.)
         if (reg == PmicOnOffIrq) {
             DEBUG("EL2: hot swap: PMIC on/off interrupts read: 0x%x, volume down %sheld\n", value & 0xFF, platform::IsVolumeDownHeld() ? "" : "not ");
         }
         if (reg == PmicOnOffIrq && (value & OnOffIrqPowerKey) != 0 && g_alternateImageAvailable && !g_swapArmed &&
             !g_alternateBootWatchdog && platform::IsVolumeDownHeld()) {
-            const std::optional<u32> chosen = GuestMenu::Run(RunningInstance(), g_alternateImageHeader.isEmummc != 0 ? 1 : 0);
-            const bool switching = chosen.has_value() && *chosen != RunningInstance() && ArmSwap();
+            const bool switching = GuestMenu::Run(RunningInstance(), g_alternateImageHeader.isEmummc != 0 ? 1 : 0, &HotSwap::ArmSwap);
             static_cast<void>(platform::ReadPmicRegisterLive(PmicOnOffIrq));
-            return switching ? value | OnOffIrqPowerKey : value & ~static_cast<u32>(OnOffIrqPowerKey);
+            if (switching) {
+                g_sleepRequested = true;
+            }
+            return value & ~static_cast<u32>(OnOffIrqPowerKey);
         }
 #endif
         return value;
@@ -1134,6 +1143,10 @@ namespace ams::hvisor {
                     char text[64];
                     std::sprintf(text, "FS: card %s (0x%lx)", *g_fsSleepResult == 0 ? "released" : "KEPT", *g_fsSleepResult);
                     platform::StatusScreenNote(text, *g_fsSleepResult != 0);
+                    // The switch is on: the cores Horizon turns off next help with the RAM swap (see OnSystemSuspend)
+                    if (*g_fsSleepResult == 0) {
+                        platform::SdCard::HireConveyorCrew();
+                    }
                 }
 #endif
                 break;
@@ -1141,6 +1154,8 @@ namespace ams::hvisor {
                 g_fsSleepResult.reset();
                 DebugLog("EL2: hot swap: FS woke up, result 0x%lx\n", frame->ReadRegister(1));
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+                // A sleep that didn't happen after all: no crew for it
+                platform::SdCard::StopConveyorCrew();
                 // A resumed instance: how its wake went, to the SD card now that its FS has the card again; it's up
                 if (std::exchange(g_resumeLogPending, false)) {
                     DebugLog("EL2: hot swap: saving the resume's log: %lu\n", platform::SdCard::SaveLogLive());
@@ -1180,6 +1195,24 @@ namespace ams::hvisor {
                     .numBlocks = frame->ReadRegister(4),
                 };
                 break;
+            case SleepRequestFunctionId: {
+                const bool requested = g_sleepRequested.exchange(false);
+                if (requested) {
+                    DEBUG("EL2: hot swap: ams.mitm told to press the power button\n");
+                }
+                frame->WriteRegister(1, requested ? 1 : 0);
+                break;
+            }
+            case NoteFunctionId: {
+                char tag[sizeof(u64) + 1] = {};
+                const u64 chunk = frame->ReadRegister(1);
+                std::memcpy(tag, &chunk, sizeof(u64));
+                DEBUG(
+                    "EL2: hot swap: ams.mitm: %s 0x%lx 0x%lx 0x%lx\n", tag, frame->ReadRegister(2), frame->ReadRegister(3),
+                    frame->ReadRegister(4)
+                );
+                break;
+            }
             default:
                 break;
         }

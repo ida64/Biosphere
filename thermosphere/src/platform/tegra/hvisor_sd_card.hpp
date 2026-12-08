@@ -126,6 +126,20 @@ namespace ams::hvisor::platform {
             // (the host reads it from there right after). Returns 0, or why it didn't.
             static u64 DumpSavedLog(bool coldbootArea);
 
+            /*
+                The RAM swap's other cores (see RunConveyor's crew). HireConveyorCrew: once a switch is due at the next
+                deep sleep (FS let go of the card), the cores Horizon turns off on its way there stay ours instead
+                (IsConveyorCrewHiring: from their trapped CPU_OFF they go to RunConveyorWorker, help, and only then
+                power off, never returning); meanwhile Horizon reads them as off (FilterPowerGateStatusRead, for its
+                register reads through the secure monitor: the value it gets). StopConveyorCrew: before the deep
+                sleep goes to the secure monitor, swap or not, they're off for real.
+            */
+            static void HireConveyorCrew();
+            static bool IsConveyorCrewHiring();
+            [[noreturn]] static void RunConveyorWorker();
+            static u32 FilterPowerGateStatusRead(uintptr_t address, u32 value);
+            static void StopConveyorCrew();
+
             // From now on: what SaveLogToSwapFile saves starts here at the earliest (on wake: not the previous boot's
             // log, which holds the saved log it printed itself, but this boot's)
             static void MarkLogSaveStart();

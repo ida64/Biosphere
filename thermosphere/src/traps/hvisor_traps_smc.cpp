@@ -317,6 +317,12 @@ namespace ams::hvisor::traps {
             case 0x84000002: {
                 // CPU_OFF
                 CpuOffHook();
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+                // A RAM swap ahead (hot swap): the core stays, to help with it, and powers off afterwards
+                if (platform::SdCard::IsConveyorCrewHiring()) {
+                    platform::SdCard::RunConveyorWorker();
+                }
+#endif
                 break;
             }
             case 0xC4000003: {
@@ -387,8 +393,15 @@ namespace ams::hvisor::traps {
 #else
         // Hot swap development aid: which call a core is in, should the secure monitor never come back from it
         HotSwap::NoteSmcForwarded(frame, smcId, funcId);
+        const u64 registerAddress = frame->x[1];
         CallSmcIndirect(frame, smcId);
         HotSwap::NoteSmcReturned();
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        // ReadWriteRegister: the cores kept for a RAM swap read as off (see SdCard::FilterPowerGateStatusRead)
+        if (smcId == 1 && funcId == 0xC3000008 && frame->x[0] == 0) {
+            frame->x[1] = platform::SdCard::FilterPowerGateStatusRead(registerAddress, static_cast<u32>(frame->x[1]));
+        }
+#endif
 #endif
         frame->SkipInstruction(4);
     }

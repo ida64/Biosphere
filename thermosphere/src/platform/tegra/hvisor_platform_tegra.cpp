@@ -486,6 +486,11 @@ namespace ams::hvisor::platform {
         return g_gpio.Read(Gpio::volDown) == Gpio::Level::Low;
     }
 
+    void TurnBacklightOff()
+    {
+        g_gpio.Write(Gpio::lcdBlEn, Gpio::Level::Low);
+    }
+
     GuestConfig GetSecondaryGuestConfig(u32 id)
     {
         ENSURE(id >= 1 && id < MAX_GUEST && AreSecondaryGuestsPresent());

@@ -320,18 +320,18 @@ namespace ams::hvisor {
 
     }
 
-    std::optional<u32> GuestMenu::Run(u32 runningInstance, u32 emummcInstance)
+    bool GuestMenu::Run(u32 runningInstance, u32 emummcInstance, bool (*armSwitch)())
     {
         if (!GuestPause::StopPrimaryForHypervisor()) {
             DEBUG("EL2: guest menu: Horizon didn't stop\n");
-            return std::nullopt;
+            return false;
         }
         ON_SCOPE_EXIT { GuestPause::ReleasePrimaryFromHypervisor(); };
 
         Screen screen{};
         if (!platform::CaptureScreen(screen)) {
             DEBUG("EL2: guest menu: no screen to draw on\n");
-            return std::nullopt;
+            return false;
         }
 
         Layout l{};
@@ -339,7 +339,7 @@ namespace ams::hvisor {
         const u32 panelWidth = static_cast<u32>(l.D(PanelWidth) / 16), panelHeight = static_cast<u32>(l.D(PanelHeight) / 16);
         const u32 margin = static_cast<u32>(l.D(Margin) / 16);
         if (panelWidth + 2 * margin > screen.width || panelHeight + 2 * margin > screen.height) {
-            return std::nullopt;
+            return false;
         }
         l.width = panelWidth + 2 * margin;
         l.height = panelHeight + 2 * margin;
@@ -358,7 +358,7 @@ namespace ams::hvisor {
         const auto scratch = platform::MapScratchMemory();
         if (!scratch.has_value() || scratch->second < 5 * pixels * sizeof(u32)) {
             DEBUG("EL2: guest menu: no scratch memory\n");
-            return std::nullopt;
+            return false;
         }
         ON_SCOPE_EXIT { platform::UnmapScratchMemory(); };
         u32 *saved = reinterpret_cast<u32 *>(scratch->first);
@@ -379,7 +379,7 @@ namespace ams::hvisor {
             saved[y * l.width + x] = load(p);
             original[y * l.width + x] = screen.ToRgb(saved[y * l.width + x]);
         })) {
-            return std::nullopt;
+            return false;
         }
         Blur(original, blurred, frames[0], static_cast<s32>(l.width), static_cast<s32>(l.height), std::max(l.D(14) / 16, 1));
         // The second frame first: the first one's buffer held the blur's passes
@@ -435,9 +435,16 @@ namespace ams::hvisor {
         // Everything let go before Horizon runs again, the picture as it was
         for (const u64 deadline = Now() + 2 * frequency; platform::ReadMenuButtons() != 0 && Now() < deadline;) {
         }
+
+        // The other instance chosen and the switch armed: dark at once (Horizon's sleep takes its time), before its
+        // picture comes back
+        const bool switching = chosen.has_value() && *chosen != runningInstance && armSwitch();
+        if (switching) {
+            platform::TurnBacklightOff();
+        }
         ForEachPixel(screen, l, all, [&](u32 x, u32 y, u8 *p) { store(p, saved[y * l.width + x]); });
-        DEBUG("EL2: guest menu: %s\n", chosen.has_value() ? (*chosen == runningInstance ? "stays" : "switches") : "timed out");
-        return chosen;
+        DEBUG("EL2: guest menu: %s\n", switching ? "switches" : chosen.has_value() ? "stays" : "closed");
+        return switching;
     }
 
 }

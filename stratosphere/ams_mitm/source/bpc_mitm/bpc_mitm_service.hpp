@@ -15,10 +15,14 @@
  */
 #pragma once
 #include <stratosphere.hpp>
+#include "bpc_power_button.hpp"
 
-#define AMS_BPC_MITM_INTERFACE_INFO(C, H)                       \
-    AMS_SF_METHOD_INFO(C, H, 0, Result, ShutdownSystem, (), ()) \
-    AMS_SF_METHOD_INFO(C, H, 1, Result, RebootSystem,   (), ())
+#define AMS_BPC_MITM_INTERFACE_INFO(C, H)                                                                      \
+    AMS_SF_METHOD_INFO(C, H,  0, Result, ShutdownSystem,      (), ())                                         \
+    AMS_SF_METHOD_INFO(C, H,  1, Result, RebootSystem,        (), ())                                         \
+    AMS_SF_METHOD_INFO(C, H,  5, Result, GetPowerEvent,       (sf::OutCopyHandle out, u32 target), (out, target)) \
+    AMS_SF_METHOD_INFO(C, H,  7, Result, GetPowerButtonEvent, (sf::OutCopyHandle out, u32 target), (out, target)) \
+    AMS_SF_METHOD_INFO(C, H, 14, Result, GetPowerButton,      (sf::Out<bool> out), (out))
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::mitm::bpc::impl, IBpcMitmInterface, AMS_BPC_MITM_INTERFACE_INFO, 0xF6C277FD)
 
@@ -27,22 +31,35 @@ namespace ams::mitm::bpc {
     class BpcMitmService : public sf::MitmServiceImplBase {
         public:
             using MitmServiceImplBase::MitmServiceImplBase;
+        private:
+            /* Thermosphère's hot swap: those which take bpc's power button events (see bpc_power_button.hpp). */
+            static bool IsPowerButtonClient(const sm::MitmProcessInfo &client_info) {
+                return client_info.program_id == ncm::SystemProgramId::Hid || client_info.program_id == ncm::SystemProgramId::Ptm;
+            }
         public:
             static bool ShouldMitm(const sm::MitmProcessInfo &client_info) {
                 /* We will mitm:
                  * - am (omm on 14.0.0+), to intercept the Reboot/Power buttons in the overlay menu.
                  * - fatal, to simplify payload reboot logic significantly
                  * - hbl, to allow homebrew to take advantage of the feature.
+                 * - hid and ptm, for their power button events only.
                  */
-                return client_info.program_id == ncm::SystemProgramId::Am ||
-                       client_info.program_id == ncm::SystemProgramId::Omm ||
-                       client_info.program_id == ncm::SystemProgramId::Fatal ||
-                       client_info.override_status.IsHbl();
+                const bool mitm = client_info.program_id == ncm::SystemProgramId::Am ||
+                                  client_info.program_id == ncm::SystemProgramId::Omm ||
+                                  client_info.program_id == ncm::SystemProgramId::Fatal ||
+                                  client_info.override_status.IsHbl() ||
+                                  IsPowerButtonClient(client_info);
+                /* Development aid (Thermosphère's hot swap): who takes bpc, for its log. */
+                NoteToThermosphere("session", client_info.program_id.value, mitm);
+                return mitm;
             }
         public:
             /* Overridden commands. */
             Result ShutdownSystem();
             Result RebootSystem();
+            Result GetPowerEvent(sf::OutCopyHandle out, u32 target);
+            Result GetPowerButtonEvent(sf::OutCopyHandle out, u32 target);
+            Result GetPowerButton(sf::Out<bool> out);
     };
     static_assert(impl::IsIBpcMitmInterface<BpcMitmService>);
 

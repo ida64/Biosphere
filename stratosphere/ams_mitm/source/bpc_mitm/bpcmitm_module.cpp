@@ -17,6 +17,7 @@
 #include "../amsmitm_initialization.hpp"
 #include "bpcmitm_module.hpp"
 #include "bpc_mitm_service.hpp"
+#include "bpc_power_button.hpp"
 
 namespace ams::mitm::bpc {
 
@@ -64,13 +65,16 @@ namespace ams::mitm::bpc {
     }
 
     void MitmModule::ThreadFunction(void *) {
-        /* Wait until initialization is complete. */
-        mitm::WaitInitialized();
+        /* Not waiting for initialization (the SD card): omm takes bpc's power button events early, and they have to */
+        /* be ours (see bpc_power_button.hpp). Until then, reboots go to bpc (none managed yet), shutdowns need nothing. */
 
         /* Create bpc mitm. */
         const sm::ServiceName service_name = (hos::GetVersion() >= hos::Version_2_0_0) ? MitmServiceName : DeprecatedMitmServiceName;
 
         R_ABORT_UNLESS((g_server_manager.RegisterMitmServer<BpcMitmService>(PortIndex_Mitm, service_name)));
+
+        /* Thermosphère's hot swap: presses of the power button (see bpc_power_button.hpp). */
+        StartPowerButtonThread();
 
         /* Loop forever, servicing our services. */
         g_server_manager.LoopProcess();

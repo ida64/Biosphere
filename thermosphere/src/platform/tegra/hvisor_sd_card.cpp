@@ -34,6 +34,7 @@
 #include "../../cpu/hvisor_cpu_sysreg_general.hpp"
 #include "../../hvisor_guest_pause.hpp"
 #include "../../cpu/hvisor_cpu_caches.hpp"
+#include "../../traps/hvisor_traps_smc.hpp"
 
 /*
     What Horizon expects to find on wake, from its driver's sleep/wake paths (SdCardDeviceAccessor::PutSdCardToSleep
@@ -1855,9 +1856,6 @@ namespace ams::hvisor::platform {
             return op - dst;
         }
 
-        // Its working memory (cacheable)
-        u16 g_lz4Table[1 << Lz4HashLog];
-
     }
 
     namespace {
@@ -2069,6 +2067,125 @@ namespace ams::hvisor::platform {
         };
 
         /*
+            The conveyor's crew (see RunConveyor): the other cores, which Horizon turns off on its way to deep sleep, kept
+            instead (see SdCard::HireConveyorCrew, RunConveyorWorker) and off for real afterwards, compress and decompress
+            blocks with this one, a block each at a time. Their buffers (a block's worth, an LZ4 hash table): past the
+            read staging in the DMA window.
+        */
+        constexpr size_t CrewOffset = DmaReadStagingOffset + (StagingRoom + 0xFFFF) / 0x10000 * 0x10000;
+        constexpr size_t CrewTableBytes = sizeof(u16) << Lz4HashLog;
+        constexpr size_t CrewBytes = MAX_CORE * (SwapBlockSize + CrewTableBytes);
+        constexpr u32 PsciCpuOff = 0x84000002;
+
+        enum CrewTaskKind : u32 {
+            CrewTask_None,
+            CrewTask_Compress,      // the block at pa: size 0 if all zeroes, else into the buffer (SwapBlockSize: raw)
+            CrewTask_Decompress,    // size bytes at src into the block at pa (0: zeroes, SwapBlockSize: raw); ok
+        };
+        struct CrewTask {
+            u32 kind;
+            uintptr_t pa;
+            const u8 *src;
+            u32 size;
+            bool ok;
+        };
+        struct Crew {
+            std::atomic<u32> generation;
+            std::atomic<u32> done;
+            std::atomic<u32> up;            // the workers waiting for tasks (a bit per core)
+            std::atomic<bool> leave;
+            u32 workers;                    // the ones taking tasks in this conveyor run
+            bool hiring;                    // cores Horizon turns off join instead (see SdCard::HireConveyorCrew)
+            CrewTask tasks[MAX_CORE];       // by core
+            u8 *buffers[MAX_CORE];
+            u16 *tables[MAX_CORE];
+        };
+        constinit Crew g_crew = {};
+
+        void RunCrewTask(u32 core)
+        {
+            CrewTask &t = g_crew.tasks[core];
+            u8 *const ram = CpuView(t.pa);
+            if (t.kind == CrewTask_Compress) {
+                t.size = 0;
+                if (!IsZero(t.pa, SwapBlockSize)) {
+                    t.size = static_cast<u32>(Lz4Compress(ram, SwapBlockSize, g_crew.buffers[core], SwapBlockSize - 1, g_crew.tables[core]));
+                    if (t.size == 0) {
+                        std::memcpy(g_crew.buffers[core], ram, SwapBlockSize);
+                        t.size = SwapBlockSize;
+                    }
+                }
+            } else if (t.kind == CrewTask_Decompress) {
+                t.ok = true;
+                if (t.size == 0) {
+                    std::memset(ram, 0, SwapBlockSize);
+                } else if (t.size == SwapBlockSize) {
+                    std::memcpy(ram, t.src, SwapBlockSize);
+                } else {
+                    t.ok = Lz4Decompress(t.src, t.size, ram, SwapBlockSize);
+                }
+            }
+        }
+
+        // The members' buffers, through the cacheable view (RunConveyor's session); whether there's room for them
+        bool SetCrewBuffers()
+        {
+            const uintptr_t base = SdCard::GetDmaBufferAddress() + CrewOffset;
+            for (u32 core = 0; core < MAX_CORE; core++) {
+                g_crew.buffers[core] = CpuView(base + core * SwapBlockSize);
+                g_crew.tables[core] = CpuView<u16>(base + MAX_CORE * SwapBlockSize + core * CrewTableBytes);
+            }
+            return SdCard::GetDmaBufferSize() >= CrewOffset + CrewBytes;
+        }
+
+        // Every member's task (this core's included), until all are done
+        void RunCrew()
+        {
+            const u32 workers = g_crew.workers;
+            g_crew.done.store(0, std::memory_order_relaxed);
+            g_crew.generation.fetch_add(1, std::memory_order_release);
+            RunCrewTask(currentCoreCtx->GetCoreId());
+            while (g_crew.done.load(std::memory_order_acquire) != static_cast<u32>(__builtin_popcount(workers))) {
+                __asm__ __volatile__("yield" ::: "memory");
+            }
+        }
+
+        // From now on, cores Horizon turns off on its way to deep sleep join the crew instead (see
+        // SdCard::HireConveyorCrew), if there's room for their buffers
+        void HireCrew()
+        {
+            g_crew.workers = 0;
+            g_crew.generation.store(0);
+            g_crew.done.store(0);
+            g_crew.up.store(0);
+            g_crew.leave.store(false);
+            for (u32 core = 0; core < MAX_CORE; core++) {
+                g_crew.tasks[core] = {};
+            }
+            g_crew.hiring = SdCard::GetDmaBufferSize() >= CrewOffset + CrewBytes;
+            cpu::dsbSy();
+        }
+
+        // The workers off again, as the deep sleep needs them (see mesosphere's WaitOtherCpuPowerOff)
+        void StopCrew()
+        {
+            g_crew.leave.store(true, std::memory_order_release);
+            const u64 start = GetMicroSeconds();
+            while (g_crew.up.load(std::memory_order_acquire) != 0 && GetMicroSeconds() - start < 100'000) {
+            }
+            constexpr u32 PowerGatedCpus123 = 7u << 9;
+            u32 status = 0;
+            do {
+                status = sd_card_glue::AccessSecureRegister(PmcBase + APBDEV_PMC_PWRGATE_STATUS).value_or(0);
+            } while ((status & PowerGatedCpus123) != 0 && GetMicroSeconds() - start < 200'000);
+            if (g_crew.up.load() != 0 || (status & PowerGatedCpus123) != 0) {
+                DEBUG("EL2: RAM swap: crew still up 0x%x, power gate status 0x%x\n", g_crew.up.load(), status);
+            }
+            g_crew.workers = 0;
+            g_crew.hiring = false;
+        }
+
+        /*
             In a session from scratch, RAM mapped cacheable (see CpuView): saveRole's image from RAM into the stash and
             restoreRole's (in it) back into RAM, block by block (see above); either may be absent, they can't be the
             same. With freeMap (a bit per block), saveRole's blocks set there are left out. A failure with restoreRole
@@ -2082,7 +2199,6 @@ namespace ams::hvisor::platform {
             const uintptr_t stash = StashAddress();
             const size_t ringSize = RingSize();
             u8 *const ring = CpuView(stash + StashRingOffset);
-            u8 *const scratch = CpuView(stash + StashScratchOffset);
             const uintptr_t writeStagingPa = SdCard::GetDmaBufferAddress() + DmaWriteStagingOffset;
             const uintptr_t readStagingPa = SdCard::GetDmaBufferAddress() + DmaReadStagingOffset;
             u8 *const writeStaging = CpuView(writeStagingPa);
@@ -2153,93 +2269,154 @@ namespace ams::hvisor::platform {
                 GuestRamStart, ramEnd, stash, ringSize, g_ringHead, g_ringTail
             );
 
-            for (size_t b = 0; b < blocks; b++) {
-                SetWatchdog(10);
-                // Development aid: how far it got, on the card, should it never finish
-                if (b % 4096 == 0) {
-                    DEBUG("EL2: RAM swap: conveyor at block %lu of %lu, ring tail 0x%lx, in at 0x%lx\n", b, blocks, g_ringTail, inPosition);
-                    static_cast<void>(SaveLogToSwapFile(header.swapFiles[0].sector, SdCard::GetDmaBufferAddress()));
+            // A batch of a block per member of the crew at a time: the outgoing blocks compressed (each into its
+            // member's buffer), then the incoming ones decompressed over them, then the outgoing ones into the ring, in
+            // order, with the room the incoming ones left. What comes from the card is read in order, one block at a
+            // time (its staging moves what's left of it).
+            const u32 self = BIT(currentCoreCtx->GetCoreId());
+            g_crew.workers = SetCrewBuffers() ? g_crew.up.load(std::memory_order_acquire) & ~self : 0;
+            const u32 crew = g_crew.workers | self;
+            u32 members[MAX_CORE];
+            size_t crewSize = 0;
+            for (u32 core = 0; core < MAX_CORE; core++) {
+                if ((crew & BIT(core)) != 0) {
+                    members[crewSize++] = core;
                 }
+            }
+            DEBUG("EL2: RAM swap: conveyor crew 0x%x\n", crew);
+
+            // An incoming block, on its own
+            const auto restoreOne = [&](size_t b) -> Result {
                 const uintptr_t pa = GuestRamStart + b * SwapBlockSize;
                 u8 *const ram = CpuView(pa);
+                const size_t size = inIndex[b];
+                if (size == SwapFreeBlock) {
+                    R_SUCCEED();
+                }
+                if (size == 0) {
+                    std::memset(ram, 0, SwapBlockSize);
+                    R_SUCCEED();
+                }
+                R_UNLESS(size <= SwapBlockSize, sdmmc::ResultNotImplemented());
+                const u8 *src;
+                if (b < in->firstCardBlock) {
+                    inPosition = RingPlace(inPosition, size, ringSize);
+                    src = ring + inPosition % ringSize;
+                    inPosition += size;
+                    stats.restoredRing += size;
+                } else {
+                    if (end - start < size) {
+                        const size_t left = end - start;
+                        const size_t base = util::AlignUp(left, SdCard::SectorSize) - left;
+                        std::memmove(readStaging + base, readStaging + start, left);
+                        start = base;
+                        end = base + left;
+                        const u32 count = static_cast<u32>(std::min<size_t>(StagingSize / SdCard::SectorSize, inFileEnd - inSector));
+                        R_TRY(read(count, readStagingPa + end));
+                        end += count * SdCard::SectorSize;
+                        R_UNLESS(end - start >= size, sdmmc::ResultNotImplemented());
+                    }
+                    src = readStaging + start;
+                    start += size;
+                    stats.restoredCard += size;
+                }
+                if (size == SwapBlockSize) {
+                    std::memcpy(ram, src, SwapBlockSize);
+                } else if (!Lz4Decompress(src, size, ram, SwapBlockSize)) {
+                    DEBUG("EL2: RAM swap: block %lu (0x%lx) doesn't decompress\n", b, pa);
+                    return sdmmc::ResultNotImplemented();
+                }
+                R_SUCCEED();
+            };
 
-                // Out, compressed first: where it goes in the ring if a block of any size fits there (the ring's free
-                // room, past what's left of the other's), else into the scratch block
-                size_t outSize = 0;
-                u8 *outData = nullptr;
+            for (size_t first = 0; first < blocks; first += crewSize) {
+                const size_t count = std::min(crewSize, blocks - first);
+                SetWatchdog(10);
+                // Development aid: how far it got, on the card, should it never finish
+                if (first % 4096 < count) {
+                    DEBUG("EL2: RAM swap: conveyor at block %lu of %lu, ring tail 0x%lx, in at 0x%lx\n", first, blocks, g_ringTail, inPosition);
+                    static_cast<void>(SaveLogToSwapFile(header.swapFiles[0].sector, SdCard::GetDmaBufferAddress()));
+                }
+
+                // Out, compressed first (what's free in its kernel left out)
                 if (out != nullptr) {
-                    if (freeMap != nullptr && ((freeMap[b / BITSIZEOF(u64)] >> (b % BITSIZEOF(u64))) & 1) != 0) {
-                        outIndex[b] = SwapFreeBlock;
-                        stats.freeBlocks++;
-                    } else {
-                        if (!IsZero(pa, SwapBlockSize)) {
-                            const u64 head = inAtHead ? inPosition : g_ringHead;
-                            const u64 place = RingPlace(g_ringTail, SwapBlockSize, ringSize);
-                            const bool inRing = out->firstCardBlock == blocks && place + SwapBlockSize - head <= ringSize;
-                            outData = inRing ? ring + place % ringSize : scratch;
-                            outSize = Lz4Compress(ram, SwapBlockSize, outData, SwapBlockSize - 1, g_lz4Table);
-                            if (outSize == 0) {
-                                std::memcpy(outData, ram, SwapBlockSize);
-                                outSize = SwapBlockSize;
-                            }
+                    for (size_t k = 0; k < count; k++) {
+                        const size_t b = first + k;
+                        CrewTask &task = g_crew.tasks[members[k]];
+                        task = {.kind = CrewTask_Compress, .pa = GuestRamStart + b * SwapBlockSize};
+                        if (freeMap != nullptr && ((freeMap[b / BITSIZEOF(u64)] >> (b % BITSIZEOF(u64))) & 1) != 0) {
+                            task.kind = CrewTask_None;
+                            outIndex[b] = SwapFreeBlock;
+                            stats.freeBlocks++;
                         }
-                        outIndex[b] = static_cast<u32>(outSize);
+                    }
+                    for (size_t k = count; k < crewSize; k++) {
+                        g_crew.tasks[members[k]] = {};
+                    }
+                    RunCrew();
+                    for (size_t k = 0; k < count; k++) {
+                        const CrewTask &task = g_crew.tasks[members[k]];
+                        if (task.kind == CrewTask_Compress) {
+                            outIndex[first + k] = task.size;
+                        }
                     }
                 }
 
-                // In, over it
+                // In, over them
                 if (in != nullptr) {
-                    const size_t size = inIndex[b];
-                    if (size == SwapFreeBlock) {
-                        // Free in its kernel: whatever is there will do
-                    } else if (size == 0) {
-                        std::memset(ram, 0, SwapBlockSize);
+                    bool fromCard = false;
+                    for (size_t k = 0; k < count; k++) {
+                        const size_t size = inIndex[first + k];
+                        fromCard |= size != SwapFreeBlock && size != 0 && first + k >= in->firstCardBlock;
+                    }
+                    if (fromCard) {
+                        for (size_t k = 0; k < count; k++) {
+                            R_TRY(restoreOne(first + k));
+                        }
                     } else {
-                        if (size > SwapBlockSize) {
-                            return sdmmc::ResultNotImplemented();
-                        }
-                        const u8 *src;
-                        if (b < in->firstCardBlock) {
-                            inPosition = RingPlace(inPosition, size, ringSize);
-                            src = ring + inPosition % ringSize;
-                            inPosition += size;
-                            stats.restoredRing += size;
-                        } else {
-                            if (end - start < size) {
-                                const size_t left = end - start;
-                                const size_t base = util::AlignUp(left, SdCard::SectorSize) - left;
-                                std::memmove(readStaging + base, readStaging + start, left);
-                                start = base;
-                                end = base + left;
-                                const u32 count = static_cast<u32>(std::min<size_t>(StagingSize / SdCard::SectorSize, inFileEnd - inSector));
-                                R_TRY(read(count, readStagingPa + end));
-                                end += count * SdCard::SectorSize;
-                                if (end - start < size) {
-                                    return sdmmc::ResultNotImplemented();
-                                }
+                        for (size_t k = 0; k < crewSize; k++) {
+                            CrewTask &task = g_crew.tasks[members[k]];
+                            task = {};
+                            if (k >= count) {
+                                continue;
                             }
-                            src = readStaging + start;
-                            start += size;
-                            stats.restoredCard += size;
+                            const size_t b = first + k;
+                            const size_t size = inIndex[b];
+                            if (size == SwapFreeBlock) {
+                                continue;
+                            }
+                            R_UNLESS(size <= SwapBlockSize, sdmmc::ResultNotImplemented());
+                            task = {.kind = CrewTask_Decompress, .pa = GuestRamStart + b * SwapBlockSize, .size = static_cast<u32>(size)};
+                            if (size != 0) {
+                                inPosition = RingPlace(inPosition, size, ringSize);
+                                task.src = ring + inPosition % ringSize;
+                                inPosition += size;
+                                stats.restoredRing += size;
+                            }
                         }
-                        if (size == SwapBlockSize) {
-                            std::memcpy(ram, src, SwapBlockSize);
-                        } else if (!Lz4Decompress(src, size, ram, SwapBlockSize)) {
-                            DEBUG("EL2: RAM swap: block %lu (0x%lx) doesn't decompress\n", b, pa);
-                            return sdmmc::ResultNotImplemented();
+                        RunCrew();
+                        for (size_t k = 0; k < count; k++) {
+                            if (!g_crew.tasks[members[k]].ok && g_crew.tasks[members[k]].kind == CrewTask_Decompress) {
+                                DEBUG("EL2: RAM swap: block %lu doesn't decompress\n", first + k);
+                                return sdmmc::ResultNotImplemented();
+                            }
                         }
                     }
                 }
 
-                // Out, into the ring (with the room the other's block just left) or, once it doesn't fit, to the card
-                if (outSize != 0) {
+                // Out, into the ring (with the room the incoming ones just left) or, once it doesn't fit, to the card
+                for (size_t k = 0; out != nullptr && k < count; k++) {
+                    const size_t b = first + k;
+                    const size_t outSize = outIndex[b] == SwapFreeBlock ? 0 : outIndex[b];
+                    const u8 *outData = g_crew.buffers[members[k]];
+                    if (outSize == 0) {
+                        continue;
+                    }
                     if (out->firstCardBlock == blocks) {
                         const u64 head = inAtHead ? inPosition : g_ringHead;
                         const u64 place = RingPlace(g_ringTail, outSize, ringSize);
                         if (place + outSize - head <= ringSize) {
-                            if (outData != ring + place % ringSize) {
-                                std::memmove(ring + place % ringSize, outData, outSize);
-                            }
+                            std::memcpy(ring + place % ringSize, outData, outSize);
                             g_ringTail = place + outSize;
                             stats.savedRing += outSize;
                         } else {
@@ -2256,8 +2433,8 @@ namespace ams::hvisor::platform {
                     }
                 }
 
-                if (b % 256 == 0) {
-                    ShowTransferProgress(out != nullptr, saveRole.value_or(restoreRole.value_or(0)), (b * SwapBlockSize) >> 20, megabytesTotal, startUs);
+                if (first % 256 < count) {
+                    ShowTransferProgress(out != nullptr, saveRole.value_or(restoreRole.value_or(0)), (first * SwapBlockSize) >> 20, megabytesTotal, startUs);
                 }
             }
 
@@ -2456,7 +2633,7 @@ namespace ams::hvisor::platform {
 
         void Line(size_t row, const char *text, u32 color = 0xFFFFFFFF)
         {
-            if (!g_shown || row >= Rows) {
+            if (!Enabled || !g_shown || row >= Rows) {
                 return;
             }
             char padded[Columns + 1];
@@ -2473,7 +2650,7 @@ namespace ams::hvisor::platform {
 
         void Log(const char *text, u32 color = 0xFFC0C0C0)
         {
-            if (!g_shown) {
+            if (!Enabled || !g_shown) {
                 return;
             }
             if (g_logRow >= Rows) {
@@ -2750,14 +2927,14 @@ namespace ams::hvisor::platform {
         // The same, for a sleep that doesn't switch after all: off again before the deep sleep goes on
         void HideFromHorizon()
         {
-            if (g_shown) {
+            if (Enabled && g_shown) {
                 WithBorrowedI2c5(Hide);
             }
         }
 
         void Hide()
         {
-            if (!g_shown) {
+            if (!Enabled || !g_shown) {
                 return;
             }
             g_shown = false;
@@ -2854,6 +3031,61 @@ namespace ams::hvisor::platform {
             status_screen::Line(save ? 5 : 7, bar, 0xFF40C0FF);
         }
 
+    }
+
+    void SdCard::RunConveyorWorker()
+    {
+        // Tasks until told to leave (see RunCrew, StopCrew); what it wrote out of its caches, then off for good. Its
+        // TLBs may hold what the RAM swap mapped since it last ran here
+        const u32 core = currentCoreCtx->GetCoreId();
+        cpu::TlbInvalidateEl2Local();
+        cpu::dsbSy();
+        cpu::isb();
+        u32 seen = g_crew.generation.load(std::memory_order_acquire);
+        g_crew.up.fetch_or(BIT(core), std::memory_order_release);
+        for (;;) {
+            u32 generation;
+            while ((generation = g_crew.generation.load(std::memory_order_acquire)) == seen) {
+                if (g_crew.leave.load(std::memory_order_acquire)) {
+                    cpu::CleanInvalidateAllDataCaches();
+                    g_crew.up.fetch_and(~BIT(core), std::memory_order_release);
+                    ExceptionStackFrame frame{};
+                    frame.x[0] = PsciCpuOff;
+                    traps::CallSmc1(&frame);
+                    for (;;) {
+                        __asm__ __volatile__("wfi");
+                    }
+                }
+                __asm__ __volatile__("yield" ::: "memory");
+            }
+            seen = generation;
+            RunCrewTask(core);
+            g_crew.done.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    void SdCard::HireConveyorCrew()
+    {
+        HireCrew();
+    }
+
+    bool SdCard::IsConveyorCrewHiring()
+    {
+        return g_crew.hiring;
+    }
+
+    u32 SdCard::FilterPowerGateStatusRead(uintptr_t address, u32 value)
+    {
+        // The CPUs' partitions (1 to 3: bits 9 to 11) of the cores working for us, as Horizon expects them: off
+        return address == PmcBase + APBDEV_PMC_PWRGATE_STATUS ? value & ~(g_crew.up.load(std::memory_order_acquire) << 8) : value;
+    }
+
+    void SdCard::StopConveyorCrew()
+    {
+        if (g_crew.up.load() != 0) {
+            StopCrew();
+        }
+        g_crew.hiring = false;
     }
 
     void RestoreColdbootPowerState()

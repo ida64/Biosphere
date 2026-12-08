@@ -28,9 +28,10 @@ namespace ams::hvisor {
     */
     class GuestMenu final {
         public:
-            // From a trap of the primary guest's, on the core it came from. Instances: 0 (the booted one) or 1. The
-            // instance chosen; nothing if the menu couldn't come up, or after MenuTimeoutSeconds without a choice.
-            static std::optional<u32> Run(u32 runningInstance, u32 emummcInstance);
+            // From a trap of the primary guest's, on the core it came from. Instances: 0 (the booted one) or 1. Whether
+            // the other instance was chosen and armSwitch armed the switch (the screen dark already); false also if the
+            // menu couldn't come up, or after MenuTimeoutSeconds without a choice.
+            static bool Run(u32 runningInstance, u32 emummcInstance, bool (*armSwitch)());
 
             static constexpr u64 MenuTimeoutSeconds = 15;
     };
