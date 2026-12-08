@@ -249,8 +249,7 @@ namespace ams::hvisor {
 #endif
             }
 #if THERMOSPHERE_SD_SELFTEST == 1
-            // Only this core runs, the primary guest hasn't started or resumed yet. On wake, Horizon's driver finds its
-            // card as it left it (see SdCard::RunSleepEntryTest)
+            // Only this core runs, the primary guest hasn't started or resumed yet
             if (CoreContext::IsColdboot()) {
                 platform::SdCard::RunSelfTest();
             } else {

@@ -53,6 +53,19 @@ namespace ams::hvisor {
             }
         }
 
+        // 0xRRGGBB, from a pixel of the screen's
+        constexpr u32 ToRgb(u32 pixel) const
+        {
+            switch (format) {
+                case Format_Rgb565: {
+                    const u32 r = pixel >> 11 & 31, g = pixel >> 5 & 63, b = pixel & 31;
+                    return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+                }
+                case Format_Rgba8888:   return (pixel & 0xFF) << 16 | (pixel & 0xFF00) | (pixel >> 16 & 0xFF);
+                default:                return pixel & 0xFFFFFF;
+            }
+        }
+
         constexpr size_t GetOffset(u32 x, u32 y) const
         {
             const u32 xBytes = GetBytesPerPixel() * x;

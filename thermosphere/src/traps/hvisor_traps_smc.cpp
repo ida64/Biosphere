@@ -206,10 +206,6 @@ namespace ams::hvisor::traps {
         //  - 65102: how many characters the hypervisor has written to its log so far (guest consoles included);
         //  - 65103: bit 0 set if hot swap is on (see hvisor_hot_swap.hpp), bit 1 if the other instance is the one running;
         //  - 0x40000000 + N: characters 8N to 8N + 7 of its log (if still kept: see hvisor_debug_log.hpp);
-        //  - 65104 (SD_SELFTEST builds): run the SD live read test (see SdCard::RunLiveTest), its result;
-        //  - 65105 (SD_SELFTEST builds): run the SD live write test (see SdCard::RunLiveWriteTest), its result;
-        //  - 65108 + N, N up to 7 (SD_SELFTEST builds): the SD sleep entry test's stage from the next deep sleep on
-        //    (see SdCard::RunSleepEntryTest; 0: off, as on boot); the stage set.
         //  - 65116 (SD_SELFTEST builds): the instances switch at the next deep sleep (see HotSwap::ArmSwap); 1 if they will.
         //  - 65117 (SD_SELFTEST builds): the watchdog resets the console in 10s (see platform::SetWatchdog); 0.
         //  - 65118 (SD_SELFTEST builds): the other instance is up (see HotSwap::DisarmAlternateBootWatchdog); 0.
@@ -219,17 +215,14 @@ namespace ams::hvisor::traps {
         //    display (left off afterwards: a sleep and wake brings it back); 0.
         //  - 65123, 65124, 65125 (SD_SELFTEST builds): the next deep sleep saves the running instance, then restores
         //    and resumes it, restores it, or only that (see HotSwap::ArmSelfSwap); 1 if it will.
-        //  - 65127, 65128 (SD_SELFTEST builds, Tegra): the primary guest's reads of I2C5 trapped from now on, or not
-        //    (see platform::SetPmicBusReadsTrapped); 0.
+        //  - 65127 (SD_SELFTEST builds, Tegra): the PMIC's interrupt registers into our log, the clear-on-read ones last
+        //    (see platform::LogPmicInterruptsLive); 0.
         constexpr u32 getConfigUserFunctionId   = 0xC3000002; // smc #0
         constexpr u32 getConfigKernelFunctionId = 0xC3000004; // smc #1
         constexpr u64 hypervisorInfoConfigItem  = 65100;
         constexpr u64 reservedMemoryConfigItem  = 65101;
         constexpr u64 logSizeConfigItem         = 65102;
         constexpr u64 logChunkConfigItems       = 0x40000000;
-        [[maybe_unused]] constexpr u64 sdLiveTestConfigItem = 65104;
-        [[maybe_unused]] constexpr u64 sdLiveWriteTestConfigItem = 65105;
-        [[maybe_unused]] constexpr u64 sleepEntryTestStageConfigItem = 65108;
         [[maybe_unused]] constexpr u64 alternateBootConfigItem = 65116;
         [[maybe_unused]] constexpr u64 watchdogTestConfigItem = 65117;
         [[maybe_unused]] constexpr u64 alternateUpConfigItem = 65118;
@@ -237,7 +230,7 @@ namespace ams::hvisor::traps {
         [[maybe_unused]] constexpr u64 dumpColdbootLogConfigItem = 65120;
         [[maybe_unused]] constexpr u64 statusScreenTestConfigItem = 65121;
         [[maybe_unused]] constexpr u64 selfSwapConfigItem = 65123;
-        [[maybe_unused]] constexpr u64 pmicBusReadsTrappedConfigItem = 65127;
+        [[maybe_unused]] constexpr u64 pmicInterruptsConfigItem = 65127;
         constexpr u64 invalidArgumentResult     = 2;
         if ((smcId == 0 && funcId == getConfigUserFunctionId) || (smcId == 1 && funcId == getConfigKernelFunctionId)) {
             const u64 item = frame->x[1];
@@ -255,15 +248,6 @@ namespace ams::hvisor::traps {
                 frame->x[0] = 0;
                 frame->x[1] = (HotSwap::IsAlternateImageAvailable() ? 1 : 0) | (HotSwap::IsAlternateInstanceRunning() ? 2 : 0);
 #if THERMOSPHERE_SD_SELFTEST
-            } else if (item == sdLiveTestConfigItem) {
-                frame->x[0] = 0;
-                frame->x[1] = platform::SdCard::RunLiveTest();
-            } else if (item == sdLiveWriteTestConfigItem) {
-                frame->x[0] = 0;
-                frame->x[1] = platform::SdCard::RunLiveWriteTest();
-            } else if (item >= sleepEntryTestStageConfigItem && item <= sleepEntryTestStageConfigItem + platform::SdCard::SleepEntryTestStage_RoundTripAll) {
-                frame->x[0] = 0;
-                frame->x[1] = platform::SdCard::SetSleepEntryTestStage(static_cast<u32>(item - sleepEntryTestStageConfigItem));
             } else if (item == alternateBootConfigItem) {
                 frame->x[0] = 0;
                 frame->x[1] = HotSwap::ArmSwap() ? 1 : 0;
@@ -287,8 +271,8 @@ namespace ams::hvisor::traps {
                 platform::StatusScreenOff();
                 frame->x[0] = 0;
                 frame->x[1] = 0;
-            } else if (item == pmicBusReadsTrappedConfigItem || item == pmicBusReadsTrappedConfigItem + 1) {
-                platform::SetPmicBusReadsTrapped(item == pmicBusReadsTrappedConfigItem);
+            } else if (item == pmicInterruptsConfigItem) {
+                platform::LogPmicInterruptsLive();
                 frame->x[0] = 0;
                 frame->x[1] = 0;
 #endif
@@ -317,9 +301,6 @@ namespace ams::hvisor::traps {
                 // CPU_SUSPEND
                 // Power level 2 (the system's): deep sleep, all of Horizon's devices put to sleep, this core the last one
                 if (((frame->ReadRegister(1) >> 24) & 3) == 2) {
-#if THERMOSPHERE_SD_SELFTEST == 1
-                    platform::SdCard::RunSleepEntryTest();
-#endif
                     HotSwap::OnSystemSuspend(frame);
                 }
                 CpuSuspendHook(frame, 2);

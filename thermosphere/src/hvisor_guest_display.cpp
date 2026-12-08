@@ -20,8 +20,7 @@
 #include "hvisor_guest_mailbox.hpp"
 #include "hvisor_guest_pause.hpp"
 #include "hvisor_guest.hpp"
-#include "hvisor_memory_map.hpp"
-#include "cpu/hvisor_cpu_caches.hpp"
+#include "hvisor_page_window.hpp"
 #include "hvisor_synchronization.hpp"
 #include "platform/hvisor_platform.hpp"
 
@@ -33,10 +32,6 @@ namespace ams::hvisor {
         constexpr size_t PageSize = 0x1000;
         constexpr size_t MaxEventsPerCall = 6;
         constexpr u32 MaxPagesPerCall = 6;
-
-        // Normal memory, write-back, inner shareable: how the guests map their RAM
-        constexpr u64 NormalWriteBack = 0xFF;
-        constexpr u64 InnerShareable = 3;
 
         struct Display {
             Spinlock lock{};
@@ -88,44 +83,6 @@ namespace ams::hvisor {
         Screen g_screen{};
         u64 g_screenPause = 0;
         bool g_screenCaptured = false;
-
-        // Some physical memory, one page at a time, through one of the current core's slots
-        class PageWindow final {
-            NON_COPYABLE(PageWindow);
-            NON_MOVEABLE(PageWindow);
-            private:
-                static constexpr uintptr_t None = ~0ul;
-                u32 m_slot;
-                bool m_clean;
-                uintptr_t m_page = None;
-                u8 *m_va = nullptr;
-
-            public:
-                // clean: write what we wrote back to memory, for whoever reads it without the CPU caches
-                constexpr PageWindow(u32 slot, bool clean) : m_slot{slot}, m_clean{clean} {}
-                ~PageWindow() { Release(); }
-
-                u8 *Get(uintptr_t page)
-                {
-                    if (page != m_page) {
-                        Release();
-                        m_va = reinterpret_cast<u8 *>(MemoryMap::MapGuestPage(page, NormalWriteBack, InnerShareable, m_slot));
-                        m_page = page;
-                    }
-                    return m_va;
-                }
-
-                void Release()
-                {
-                    if (m_page != None) {
-                        if (m_clean) {
-                            cpu::CleanInvalidateDataCacheRange(m_va, PageSize);
-                        }
-                        MemoryMap::UnmapGuestPage(m_slot);
-                        m_page = None;
-                    }
-                }
-        };
 
         // The frame buffer, as big as it fits on the screen (whole times), centered. Black around it, if whole.
         bool DrawOnScreen(const Screen &screen, bool whole)
@@ -233,8 +190,8 @@ namespace ams::hvisor {
                 return false;
             }
 
-            const uintptr_t srcVa = MemoryMap::MapGuestPage(*src, NormalWriteBack, InnerShareable, 0);
-            const uintptr_t dstVa = MemoryMap::MapGuestPage(*dst, NormalWriteBack, InnerShareable, 1);
+            const uintptr_t srcVa = MemoryMap::MapGuestPage(*src, GuestNormalWriteBack, GuestInnerShareable, 0);
+            const uintptr_t dstVa = MemoryMap::MapGuestPage(*dst, GuestNormalWriteBack, GuestInnerShareable, 1);
             std::memcpy(reinterpret_cast<void *>(dstVa), reinterpret_cast<const void *>(srcVa), std::min(PageSize, g_display.size - offset));
             MemoryMap::UnmapGuestPage(1);
             MemoryMap::UnmapGuestPage(0);

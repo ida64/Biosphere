@@ -34,6 +34,7 @@
 #include "platform/tegra/hvisor_sd_command_proxy.hpp"
 #if THERMOSPHERE_SD_SELFTEST
 #include "hvisor_guest_pause.hpp"
+#include "hvisor_guest_menu.hpp"
 #include "platform/tegra/hvisor_sd_card.hpp"
 #endif
 #endif
@@ -219,7 +220,8 @@ namespace ams::hvisor {
         Spinlock g_deviceLogLock;
 
         // See NotePmicBusWrite: the packet on its way (its headers, its payload's first byte), the register of the last
-        // write to the PMIC, the register of the PMIC read in flight; what's been said since it was armed
+        // write to the PMIC, the register of the PMIC read in flight, whether the bus's reads are trapped for it; what's
+        // been said since it was armed
         struct PowerKeyLie {
             bool armed;
             bool irqTopSaid, onOffIrqSaid;
@@ -228,6 +230,7 @@ namespace ams::hvisor {
             u8 firstPayloadByte;
             u8 lastRegister;
             std::optional<u8> pendingRead;
+            bool readsTrapped;
         };
         constinit PowerKeyLie g_powerKeyLie = {};
         Spinlock g_powerKeyLieLock;
@@ -523,12 +526,7 @@ namespace ams::hvisor {
 #endif
         {
             std::scoped_lock lk{g_powerKeyLieLock};
-            if (g_powerKeyLie.armed) {
-                g_powerKeyLie.armed = false;
-#if defined(PLATFORM_TEGRA_T210_NINTENDO)
-                platform::SetPmicBusReadsTrapped(false);
-#endif
-            }
+            g_powerKeyLie.armed = false;
         }
         if (action == WakeAction::None) {
             return {};
@@ -550,9 +548,6 @@ namespace ams::hvisor {
             if (autoWake) {
                 std::scoped_lock lk{g_powerKeyLieLock};
                 g_powerKeyLie = PowerKeyLie{.armed = true};
-#if defined(PLATFORM_TEGRA_T210_NINTENDO)
-                platform::SetPmicBusReadsTrapped(true);
-#endif
             }
             DEBUG(
                 "EL2: hot swap: instance %u comes back at 0x%lx (x0 0x%lx), its secure monitor calls redone %s\n",
@@ -802,6 +797,17 @@ namespace ams::hvisor {
         if (((lie.words[2] & 0x3FF) >> 1) == PmicAddress) {
             if (read) {
                 lie.pendingRead = bytes == 1 ? std::optional<u8>{lie.lastRegister} : std::nullopt;
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+                // Its answer may be ours to say (see FilterPmicBusRead): the bus's reads trapped until it's read, only
+                // then (Horizon's other PMIC accesses, its boot's and its shutdown's among them, go to it as they are)
+                const u8 reg = lie.pendingRead.value_or(0);
+                const bool menu = reg == PmicOnOffIrq && g_alternateImageAvailable && !g_swapArmed && !g_alternateBootWatchdog &&
+                                  platform::IsVolumeDownHeld();
+                if (!lie.readsTrapped && ((lie.armed && (reg == PmicIrqTop || reg == PmicOnOffIrq)) || menu)) {
+                    lie.readsTrapped = true;
+                    platform::SetPmicBusReadsTrapped(true);
+                }
+#endif
             } else {
                 lie.lastRegister = lie.firstPayloadByte;
             }
@@ -815,27 +821,46 @@ namespace ams::hvisor {
             return value;
         }
 
-        std::scoped_lock lk{g_powerKeyLieLock};
-        PowerKeyLie &lie = g_powerKeyLie;
-        const std::optional<u8> reg = std::exchange(lie.pendingRead, std::nullopt);
-        if (!lie.armed || !reg.has_value()) {
-            return value;
-        }
-        if (*reg == PmicIrqTop && !lie.irqTopSaid) {
-            lie.irqTopSaid = true;
-            DEBUG("EL2: hot swap: PMIC interrupts read: 0x%x, said 0x%x (its power key)\n", value & 0xFF, IrqTopOnOff);
-            value = (value & ~0xFFu) | IrqTopOnOff;
-        } else if (*reg == PmicOnOffIrq && !lie.onOffIrqSaid) {
-            lie.onOffIrqSaid = true;
-            DEBUG("EL2: hot swap: PMIC on/off interrupts read: 0x%x, said 0x%x (its power key)\n", value & 0xFF, OnOffIrqPowerKey);
-            value = (value & ~0xFFu) | OnOffIrqPowerKey;
-        }
-        if (lie.irqTopSaid && lie.onOffIrqSaid) {
-            lie.armed = false;
-#if defined(PLATFORM_TEGRA_T210_NINTENDO)
-            platform::SetPmicBusReadsTrapped(false);
+        std::optional<u8> reg;
+        {
+            std::scoped_lock lk{g_powerKeyLieLock};
+            PowerKeyLie &lie = g_powerKeyLie;
+            reg = std::exchange(lie.pendingRead, std::nullopt);
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+            if (std::exchange(lie.readsTrapped, false)) {
+                platform::SetPmicBusReadsTrapped(false);
+            }
 #endif
+            if (lie.armed && reg.has_value()) {
+                if (*reg == PmicIrqTop && !lie.irqTopSaid) {
+                    lie.irqTopSaid = true;
+                    DEBUG("EL2: hot swap: PMIC interrupts read: 0x%x, said 0x%x (its power key)\n", value & 0xFF, IrqTopOnOff);
+                    value = (value & ~0xFFu) | IrqTopOnOff;
+                } else if (*reg == PmicOnOffIrq && !lie.onOffIrqSaid) {
+                    lie.onOffIrqSaid = true;
+                    DEBUG("EL2: hot swap: PMIC on/off interrupts read: 0x%x, said 0x%x (its power key)\n", value & 0xFF, OnOffIrqPowerKey);
+                    value = (value & ~0xFFu) | OnOffIrqPowerKey;
+                }
+                lie.armed = !(lie.irqTopSaid && lie.onOffIrqSaid);
+                return value;
+            }
         }
+
+#if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
+        // Its power key pressed with volume down held: the guest menu instead (see GuestMenu), Horizon stopped in the
+        // middle of this very read. The other instance chosen: the press goes through, Horizon sleeps and the instances
+        // switch (see ArmSwap); else it never happened. Either way, what the menu's own presses left in the PMIC goes.
+        if (reg == PmicOnOffIrq) {
+            DEBUG("EL2: hot swap: PMIC on/off interrupts read: 0x%x, volume down %sheld\n", value & 0xFF, platform::IsVolumeDownHeld() ? "" : "not ");
+        }
+        if (reg == PmicOnOffIrq && (value & OnOffIrqPowerKey) != 0 && g_alternateImageAvailable && !g_swapArmed &&
+            !g_alternateBootWatchdog && platform::IsVolumeDownHeld()) {
+            const std::optional<u32> chosen = GuestMenu::Run(RunningInstance(), g_alternateImageHeader.isEmummc != 0 ? 1 : 0);
+            const bool switching = chosen.has_value() && *chosen != RunningInstance() && ArmSwap();
+            static_cast<void>(platform::ReadPmicRegisterLive(PmicOnOffIrq));
+            return switching ? value | OnOffIrqPowerKey : value & ~static_cast<u32>(OnOffIrqPowerKey);
+        }
+#endif
         return value;
     }
 
@@ -1116,9 +1141,12 @@ namespace ams::hvisor {
                 g_fsSleepResult.reset();
                 DebugLog("EL2: hot swap: FS woke up, result 0x%lx\n", frame->ReadRegister(1));
 #if defined(PLATFORM_TEGRA_T210_NINTENDO) && THERMOSPHERE_SD_SELFTEST
-                // A resumed instance: how its wake went, to the SD card now that its FS has the card again
+                // A resumed instance: how its wake went, to the SD card now that its FS has the card again; it's up
                 if (std::exchange(g_resumeLogPending, false)) {
                     DebugLog("EL2: hot swap: saving the resume's log: %lu\n", platform::SdCard::SaveLogLive());
+                }
+                if (g_alternateBootWatchdog && !g_watchingFreshBoot) {
+                    DisarmAlternateBootWatchdog();
                 }
 #endif
                 break;
@@ -1135,6 +1163,11 @@ namespace ams::hvisor {
                     __atomic_store_n(&g_fsLastMessageTicks, GetTicks(), __ATOMIC_RELAXED);
                     platform::SetWatchdog(FsSleepWatchdogSeconds);
                     g_fsSleepWatchdog = true;
+                }
+                // A boot from scratch whose FS calls us: up, as far as the watchdog goes (see OnWake)
+                if (g_alternateBootWatchdog && g_watchingFreshBoot) {
+                    g_watchingFreshBoot = false;
+                    DisarmAlternateBootWatchdog();
                 }
 #endif
                 break;

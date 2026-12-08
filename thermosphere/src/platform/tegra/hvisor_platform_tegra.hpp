@@ -68,6 +68,36 @@ namespace ams::hvisor::platform {
     // Hot swap development aid: the primary guest's reads of I2C5 (the PMIC's bus) trapped (see HotSwap::FilterPmicBusRead)
     // or not (as on boot)
     void SetPmicBusReadsTrapped(bool trapped);
+
+    /*
+        Tegra (Nintendo) only, hot swap (see GuestMenu), the primary guest stopped: the buttons the guest menu uses that
+        are down (MenuButton bits), the power button's from the PMIC over I2C5 (see ReadPmicRegisterLive); whether
+        volume down is (its GPIO only).
+    */
+    enum MenuButton : u32 {
+        MenuButton_VolumeUp     = BIT(0),
+        MenuButton_VolumeDown   = BIT(1),
+        MenuButton_Power        = BIT(2),
+    };
+    u32 ReadMenuButtons();
+    bool IsVolumeDownHeld();
+
+    /*
+        Tegra (Nintendo) only, hot swap, the primary guest stopped while its I2C5 driver is between transfers (see
+        HotSwap::FilterPmicBusRead): a register of the PMIC's, through I2C5 as the guest's driver has it set up (what
+        ours changes in the controller, back as found afterwards).
+    */
+    std::optional<u8> ReadPmicRegisterLive(u8 reg);
+
+    // Tegra (Nintendo) only, development aid, from a trap of the primary guest's: Horizon stopped, the PMIC's interrupt
+    // registers through I2C5 as above, into our log (the clear-on-read ones last: they're cleared)
+    void LogPmicInterruptsLive();
+
+    // Tegra (Nintendo) only, hot swap, no card I/O meanwhile: the DMA window's buffer, mapped cacheable, as scratch
+    // memory (address, size); then unmapped, out of the caches
+    std::optional<std::pair<uintptr_t, size_t>> MapScratchMemory();
+    void UnmapScratchMemory();
+
     bool CaptureScreen(Screen &screen);
     std::optional<uintptr_t> GetScreenPage(size_t offset);
 

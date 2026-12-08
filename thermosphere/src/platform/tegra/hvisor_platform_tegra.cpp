@@ -115,7 +115,7 @@ namespace ams::hvisor::platform {
             GPU regulators) and CL-DVFS, in the SD controllers' 2MB block, and the clock and reset controller: read only
             as well, the writes trapped, seen by HotSwap::NoteDeviceWrite and passed on as they were (how long each took
             too: a device whose clock is off stalls the bus). I2C5's reads are trapped too while HotSwap says (see
-            SetPmicBusReadsTrapped): what a resumed instance reads from the PMIC may be its (see FilterPmicBusRead).
+            SetPmicBusReadsTrapped): what Horizon reads from the PMIC may be ours to say (see FilterPmicBusRead).
         */
         struct WatchedPage {
             uintptr_t physicalAddress;
@@ -129,9 +129,6 @@ namespace ams::hvisor::platform {
             {CarPhysicalAddress, 0},
         };
         constexpr bool WatchDevices = THERMOSPHERE_SD_SELFTEST != 0;
-        // The first trapped reads since they were (see SetPmicBusReadsTrapped), logged
-        constexpr u32 MaxTrappedReadsLogged = 40;
-        constinit u32 g_trappedReadsLogged = 0;
 
         bool IsI2c5Register(uintptr_t address)
         {
@@ -182,9 +179,6 @@ namespace ams::hvisor::platform {
                     value = *reinterpret_cast<volatile u16 *>(va);
                 } else {
                     value = *reinterpret_cast<volatile u32 *>(va);
-                }
-                if (__atomic_fetch_add(&g_trappedReadsLogged, 1, __ATOMIC_RELAXED) < MaxTrappedReadsLogged) {
-                    DEBUG("EL2: core %u: read 0x%lx (%lu): 0x%x\n", currentCoreCtx->GetCoreId(), address, size, value);
                 }
                 *outValue = IsI2c5Register(address) ? HotSwap::FilterPmicBusRead(address & 0xFF, value) : value;
                 return true;
@@ -471,15 +465,25 @@ namespace ams::hvisor::platform {
             static_assert((I2c5PhysicalAddress & ~(Stage2L2Builder::blockSize - 1)) == sdmmcBlock);
             volatile u64 &entry = g_vttblL3Sdmmc[(I2c5PhysicalAddress - sdmmcBlock) / 0x1000];
             entry = (entry & ~static_cast<u64>(cpu::MMU_S2AP_RW)) | (trapped ? cpu::MMU_S2AP_NONE : cpu::MMU_S2AP_RO);
-            DEBUG("EL2: I2C5 reads trapped: %d\n", trapped ? 1 : 0);
-            if (trapped) {
-                __atomic_store_n(&g_trappedReadsLogged, 0, __ATOMIC_RELAXED);
-            }
             cpu::dsbSy();
             cpu::TlbInvalidateEl1Stage12();
             cpu::dsbSy();
             cpu::isb();
         }
+    }
+
+    u32 ReadMenuButtons()
+    {
+        constexpr u8 PmicOnOffStatus = 0x15, PowerButtonPressed = BIT(2);
+        const auto onOff = ReadPmicRegisterLive(PmicOnOffStatus);
+        return (g_gpio.Read(Gpio::volUp) == Gpio::Level::Low ? MenuButton_VolumeUp : 0) |
+               (IsVolumeDownHeld() ? MenuButton_VolumeDown : 0) |
+               (onOff.has_value() && (*onOff & PowerButtonPressed) != 0 ? MenuButton_Power : 0);
+    }
+
+    bool IsVolumeDownHeld()
+    {
+        return g_gpio.Read(Gpio::volDown) == Gpio::Level::Low;
     }
 
     GuestConfig GetSecondaryGuestConfig(u32 id)

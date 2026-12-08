@@ -1089,6 +1089,95 @@ namespace ams::hvisor::platform {
 
     namespace {
 
+        // I2C5 as the guest's driver has it set up, between its transfers (Horizon stopped): f's transfers (ours, not
+        // packet mode) go through these registers, as they were afterwards (the "go" bits aside: its own transfers set
+        // the rest up again); the interrupt status bits ours set, cleared. False if I2C5 is off.
+        template<typename F>
+        bool WithLivePmicBus(F f)
+        {
+            const uintptr_t car = Car();
+            if ((reg::Read(car + CLK_RST_CONTROLLER_RST_DEVICES_H) & CarI2c5Bit) != 0 ||
+                (reg::Read(car + CLK_RST_CONTROLLER_CLK_OUT_ENB_H) & CarI2c5Bit) == 0) {
+                return false;
+            }
+            constexpr uintptr_t I2c5PhysicalAddress = 0x7000D000;
+            constexpr uintptr_t Cnfg = 0x00, CmdAddr0 = 0x04, CmdData1 = 0x0C, InterruptStatus = 0x68, ConfigLoad = 0x8C;
+            constexpr u32 CnfgSend = BIT(9), CnfgPacketModeEnable = BIT(10);
+            constexpr u32 ConfigLoadMaster = BIT(0), ConfigLoadTimeout = BIT(2), ConfigLoadReserved5 = BIT(5);
+            const uintptr_t i2c = dd::QueryIoMapping(I2c5PhysicalAddress, 0x1000);
+            const u32 cnfg = reg::Read(i2c + Cnfg), cmdAddr0 = reg::Read(i2c + CmdAddr0), cmdData1 = reg::Read(i2c + CmdData1);
+            const u32 status = reg::Read(i2c + InterruptStatus);
+
+            sdmmc::impl::i2c_impl::SetRegisterAddress(sdmmc::impl::i2c_impl::Port_5, i2c);
+            f();
+
+            reg::Write(i2c + CmdAddr0, cmdAddr0);
+            reg::Write(i2c + CmdData1, cmdData1);
+            reg::Write(i2c + Cnfg, cnfg & ~(CnfgSend | CnfgPacketModeEnable));
+            reg::Write(i2c + ConfigLoad, ConfigLoadMaster | ConfigLoadTimeout | ConfigLoadReserved5);
+            for (u32 i = 0; i < 20 && (reg::Read(i2c + ConfigLoad) & ConfigLoadMaster) != 0; i++) {
+                util::WaitMicroSeconds(1);
+            }
+            reg::Write(i2c + InterruptStatus, reg::Read(i2c + InterruptStatus) & ~status);
+            return true;
+        }
+
+    }
+
+    std::optional<u8> ReadPmicRegisterLive(u8 reg)
+    {
+        int value = -1;
+        WithLivePmicBus([&] { value = ReadPmic(Max77620Address, reg); });
+        return value >= 0 ? std::optional<u8>{static_cast<u8>(value)} : std::nullopt;
+    }
+
+    void LogPmicInterruptsLive()
+    {
+        if (!GuestPause::StopPrimaryForHypervisor()) {
+            DEBUG("EL2: PMIC interrupts: Horizon didn't stop\n");
+            return;
+        }
+        // What doesn't clear on read first, then the RTC's and the on/off interrupts (which do)
+        constexpr u8 IrqTop = 0x05, IrqTopMask = 0x0D, OnOffIrqMask = 0x0A, OnOffStatus = 0x15, OnOffIrq = 0x0B;
+        int top = -1, topMask = -1, onOffMask = -1, onOffStatus = -1, rtcInt = -1, rtcIntMask = -1, onOffIrq = -1, topAfter = -1;
+        const bool on = WithLivePmicBus([&] {
+            top = ReadPmic(Max77620Address, IrqTop);
+            topMask = ReadPmic(Max77620Address, IrqTopMask);
+            onOffMask = ReadPmic(Max77620Address, OnOffIrqMask);
+            onOffStatus = ReadPmic(Max77620Address, OnOffStatus);
+            UpdateRtcBuffer(RtcReadBufferUpdate);
+            rtcIntMask = ReadPmic(Max77620RtcAddress, RtcIntMask);
+            rtcInt = ReadPmic(Max77620RtcAddress, RtcInt);
+            onOffIrq = ReadPmic(Max77620Address, OnOffIrq);
+            topAfter = ReadPmic(Max77620Address, IrqTop);
+        });
+        GuestPause::ReleasePrimaryFromHypervisor();
+        DEBUG(
+            "EL2: PMIC interrupts (I2C5 %s): top 0x%x mask 0x%x, on/off mask 0x%x status 0x%x, RTC int 0x%x mask 0x%x, "
+            "on/off irq 0x%x; top after 0x%x (-1: unread)\n", on ? "on" : "OFF", top, topMask, onOffMask, onOffStatus, rtcInt,
+            rtcIntMask, onOffIrq, topAfter
+        );
+    }
+
+    std::optional<std::pair<uintptr_t, size_t>> MapScratchMemory()
+    {
+        const uintptr_t window = GetDmaWindow();
+        if (window == 0 || g_session.active) {
+            return std::nullopt;
+        }
+        MapIdentity(window, bootInfo.dmaWindowSize, true);
+        return std::pair{SdCard::GetDmaBufferAddress(), SdCard::GetDmaBufferSize()};
+    }
+
+    void UnmapScratchMemory()
+    {
+        // The card's driver maps it uncacheable: no line of ours may be written back over what it reads later
+        cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(SdCard::GetDmaBufferAddress()), SdCard::GetDmaBufferSize());
+        UnmapIdentity();
+    }
+
+    namespace {
+
         // Horizon's wake masks while a deep sleep after a swap has only the power button (see QuietenWakeSources)
         constinit std::optional<std::array<u32, 2>> g_savedWakeMasks = {};
 
@@ -1634,19 +1723,6 @@ namespace ams::hvisor::platform {
                 }
         };
 
-        // The live write test's pattern for one sector of a swap file: this boot's nonce, the sector's index in the
-        // file, then bytes that depend on both (work/thermo/check_swap_pattern.py computes the same)
-        void FillPatternSector(volatile u8 *dst, u64 nonce, u32 fileSector)
-        {
-            for (size_t i = 0; i < 8; i++) {
-                dst[i] = static_cast<u8>(nonce >> (8 * i));
-                dst[8 + i] = static_cast<u8>(static_cast<u64>(fileSector) >> (8 * i));
-            }
-            for (size_t i = 16; i < SdCard::SectorSize; i++) {
-                dst[i] = static_cast<u8>(fileSector * 7 + i + static_cast<u8>(nonce));
-            }
-        }
-
         // The swap file's header (its first sector) as the boot chain wrote it this boot, read into buffer: before
         // anything is written to the file's sectors
         LiveTestResult CheckSwapFileHeader(LiveSession &session, const HotSwapImageHeader &image, u32 role, uintptr_t buffer)
@@ -1664,139 +1740,6 @@ namespace ams::hvisor::platform {
             return LiveTestResult_Success;
         }
 
-    }
-
-    /*
-        Reads the first 64MB of the card in 1MB transfers, with the card as Horizon has it (see LiveSession), and
-        compares sector 0 with the self-test's. Read only. For config item 65104 (see hvisor_traps_smc.cpp).
-    */
-    u64 SdCard::RunLiveTest()
-    {
-        ENSURE(!g_session.active);
-        const uintptr_t dmaWindow = GetDmaWindow();
-        if (dmaWindow == 0) {
-            return LiveTestResult_NoDmaWindow;
-        }
-
-        LiveSession session;
-        u64 result = session.Begin();
-        u32 done = 0, sector0Crc = 0;
-        u64 readUs = 0;
-        if (result == LiveTestResult_Success) {
-            const uintptr_t buffer = GetDmaBufferAddress();
-            MapIdentity(dmaWindow, bootInfo.dmaWindowSize);
-            // No line of the buffer may be dirty (written back over what the controller writes), or stale
-            cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(buffer), LiveTransferSectors * SectorSize);
-            const u64 readStart = GetMicroSeconds();
-            for (; done < LiveTransfers; done++) {
-                if (!session.Transfer(done * LiveTransferSectors, LiveTransferSectors, buffer, false)) {
-                    result = LiveTestResult_ReadFailed;
-                    break;
-                }
-                if (done == 0) {
-                    cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(buffer), SectorSize);
-                    sector0Crc = Crc32(reinterpret_cast<const volatile u8 *>(buffer), SectorSize);
-                }
-            }
-            readUs = GetMicroSeconds() - readStart;
-            UnmapIdentity();
-        }
-        const u64 stoppedUs = session.GetStoppedMicroSeconds();
-        session.End();
-
-        const u64 rate = readUs != 0 ? done * 100ul * 1'000'000ul / readUs : 0; // hundredths of MB/s
-        DEBUG(
-            "EL2: SD live read test: result %lu, Horizon stopped %lu us, RCA 0x%04x, SDMMC1 ASID 0x%x, last status 0x%x; "
-            "read %u MB in %lu us (%lu.%02lu MB/s), sector 0 CRC32 0x%08x (self-test: 0x%08x)\n",
-            result, stoppedUs, session.GetRca(), session.GetSavedAsid(), session.lastStatus,
-            done, readUs, rate / 100, rate % 100, sector0Crc, g_selfTestSector0Crc
-        );
-        return result;
-    }
-
-    /*
-        Writes 64MB of a known pattern (FillPatternSector) into the booted instance's swap file, right after its header
-        area, then reads it back and compares, with the card as Horizon has it (see LiveSession). Checks the file's
-        header first: nothing is written anywhere else. For config item 65105 (see hvisor_traps_smc.cpp).
-    */
-    u64 SdCard::RunLiveWriteTest()
-    {
-        ENSURE(!g_session.active);
-        const uintptr_t dmaWindow = GetDmaWindow();
-        if (dmaWindow == 0) {
-            return LiveTestResult_NoDmaWindow;
-        }
-        if (!HotSwap::IsAlternateImageAvailable()) {
-            return LiveTestResult_NoSwapFile;
-        }
-        const HotSwapImageHeader &image = HotSwap::GetAlternateImageHeader();
-        const auto swapFile = image.swapFiles[0];
-        constexpr u32 headerAreaSectors = SwapFileHeader::SwapHeaderAreaSize / SectorSize;
-        if (swapFile.sectorCount < headerAreaSectors + LiveTransfers * LiveTransferSectors) {
-            return LiveTestResult_NoSwapFile;
-        }
-
-        LiveSession session;
-        u64 result = session.Begin();
-        u32 written = 0, verified = 0, mismatches = 0;
-        u64 writeUs = 0, readUs = 0;
-        if (result == LiveTestResult_Success) {
-            const uintptr_t buffer = GetDmaBufferAddress();
-            volatile u8 *data = reinterpret_cast<volatile u8 *>(buffer);
-            MapIdentity(dmaWindow, bootInfo.dmaWindowSize);
-            cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(buffer), LiveTransferSectors * SectorSize);
-
-            result = CheckSwapFileHeader(session, image, 0, buffer);
-
-            const u64 writeStart = GetMicroSeconds();
-            for (; result == LiveTestResult_Success && written < LiveTransfers; written++) {
-                const u32 fileSector = headerAreaSectors + written * LiveTransferSectors;
-                for (u32 i = 0; i < LiveTransferSectors; i++) {
-                    FillPatternSector(data + i * SectorSize, image.swapNonce, fileSector + i);
-                }
-                cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(buffer), LiveTransferSectors * SectorSize);
-                if (!session.Transfer(swapFile.sector + fileSector, LiveTransferSectors, buffer, true)) {
-                    result = LiveTestResult_WriteFailed;
-                    break;
-                }
-            }
-            writeUs = GetMicroSeconds() - writeStart;
-
-            const u64 readStart = GetMicroSeconds();
-            for (; result == LiveTestResult_Success && verified < written; verified++) {
-                const u32 fileSector = headerAreaSectors + verified * LiveTransferSectors;
-                for (u32 i = 0; i < LiveTransferSectors; i++) {
-                    FillPatternSector(data + i * SectorSize, image.swapNonce, fileSector + i);
-                }
-                const u32 expected = Crc32(data, LiveTransferSectors * SectorSize);
-                cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(buffer), LiveTransferSectors * SectorSize);
-                if (!session.Transfer(swapFile.sector + fileSector, LiveTransferSectors, buffer, false)) {
-                    result = LiveTestResult_ReadFailed;
-                    break;
-                }
-                cpu::CleanInvalidateDataCacheRange(reinterpret_cast<const void *>(buffer), LiveTransferSectors * SectorSize);
-                if (Crc32(data, LiveTransferSectors * SectorSize) != expected) {
-                    mismatches++;
-                }
-            }
-            readUs = GetMicroSeconds() - readStart;
-            if (result == LiveTestResult_Success && mismatches != 0) {
-                result = LiveTestResult_VerifyFailed;
-            }
-            UnmapIdentity();
-        }
-        const u64 stoppedUs = session.GetStoppedMicroSeconds();
-        session.End();
-
-        const u64 writeRate = writeUs != 0 ? written * 100ul * 1'000'000ul / writeUs : 0;
-        const u64 readRate = readUs != 0 ? verified * 100ul * 1'000'000ul / readUs : 0;
-        DEBUG(
-            "EL2: SD live write test: result %lu, Horizon stopped %lu us, swap file at sector %u (%u sectors), nonce 0x%lx, "
-            "last status 0x%x; wrote %u MB in %lu us (%lu.%02lu MB/s), read back %u MB in %lu us (%lu.%02lu MB/s), %u MB differ\n",
-            result, stoppedUs, swapFile.sector, swapFile.sectorCount, image.swapNonce, session.lastStatus,
-            written, writeUs, writeRate / 100, writeRate % 100, verified, readUs, readRate / 100, readRate % 100, mismatches
-        );
-        return result;
     }
 
     namespace {
@@ -1919,9 +1862,6 @@ namespace ams::hvisor::platform {
 
     namespace {
 
-        // How far the sleep entry test goes (SleepEntryTestStage; kept across deep sleep): off until asked for
-        u32 g_sleepEntryTestStage;
-
         /*
             The end of our log, as text (NUL-padded), into the booted instance's swap file, its sectors 1 on (its own
             area: the header, in sector 0, matched): if the console hangs further on, the card can be read on a computer.
@@ -1950,120 +1890,7 @@ namespace ams::hvisor::platform {
             FillSavedLog(buffer);
             R_RETURN(SdCard::Write(swapFileSector + 1, SavedLogSize / SdCard::SectorSize, buffer));
         }
-
-        /*
-            The RAM round trip (SleepEntryTestStage_RoundTrip*): the primary guest's RAM from its kernel's start up to
-            what's set aside for us (at most maxBytes of it) goes into the booted instance's swap file (RAM at pa to the
-            file's sector SwapHeaderAreaSize / 512 + (pa - 0x80000000) / 512), gets overwritten with a pattern, comes
-            back from the file, and has to match what it was (a checksum per 16MB, taken before). RAM is only
-            overwritten once all of it is saved.
-        */
         constexpr uintptr_t GuestRamStart = 0x80060000; // below: secure carveouts (warmboot firmware...), not Horizon's
-        constexpr size_t RoundTripChunkSize = 16 << 20;
-        constexpr size_t MaxRoundTripChunks = 4096 / 16;
-        u64 g_roundTripChecksums[MaxRoundTripChunks];
-
-        uintptr_t GetRoundTripEnd(u64 maxBytes)
-        {
-            return GuestRamStart + std::min<u64>(maxBytes, bootInfo.reservedMemoryAddress - GuestRamStart);
-        }
-
-        // Cacheable reads (see RunRamRoundTrip), two sums: one of the words, one of the running sums (order matters)
-        u64 ChecksumRam(uintptr_t pa, size_t size)
-        {
-            const u64 *words = reinterpret_cast<const u64 *>(pa);
-            u64 sum = 0, sumOfSums = 0;
-            for (size_t i = 0; i < size / sizeof(u64); i++) {
-                sum += words[i];
-                sumOfSums += sum;
-            }
-            return sum ^ (sumOfSums << 32 | sumOfSums >> 32);
-        }
-
-        // In a sleep entry test session, the card woken up, the swap file's header checked, RAM up to the end mapped
-        // cacheable. Under the watchdog, rearmed for every chunk. Returns whether RAM ends up as it was.
-        bool RunRamRoundTrip(u32 swapFileSector, u32 swapFileSectorCount, u64 maxBytes)
-        {
-            constexpr u32 headerAreaSectors = SwapFileHeader::SwapHeaderAreaSize / SdCard::SectorSize;
-            const uintptr_t ramEnd = GetRoundTripEnd(maxBytes);
-            const size_t chunks = util::DivideUp(ramEnd - GuestRamStart, RoundTripChunkSize);
-            if (swapFileSectorCount < headerAreaSectors + (ramEnd - DramStart) / SdCard::SectorSize || chunks > MaxRoundTripChunks) {
-                DEBUG("EL2: SD RAM round trip: the swap file is too small for RAM up to 0x%lx\n", ramEnd);
-                return true;
-            }
-            const auto fileSectorOf = [&](uintptr_t pa) { return swapFileSector + headerAreaSectors + static_cast<u32>((pa - DramStart) / SdCard::SectorSize); };
-            const auto chunkSize = [&](size_t chunk) { return std::min<size_t>(RoundTripChunkSize, ramEnd - (GuestRamStart + chunk * RoundTripChunkSize)); };
-
-            // Horizon's last dirty lines (this core's caches and the L2; the other cores are off) into RAM first
-            cpu::CleanInvalidateAllDataCaches();
-
-            u64 t = GetMicroSeconds();
-            for (size_t c = 0; c < chunks; c++) {
-                g_roundTripChecksums[c] = ChecksumRam(GuestRamStart + c * RoundTripChunkSize, chunkSize(c));
-            }
-            const u64 checksumUs = GetMicroSeconds() - t;
-
-            t = GetMicroSeconds();
-            Result result = ResultSuccess();
-            size_t saved = 0;
-            for (; saved < chunks && R_SUCCEEDED(result); saved++) {
-                SetWatchdog(5);
-                const uintptr_t pa = GuestRamStart + saved * RoundTripChunkSize;
-                result = SdCard::Write(fileSectorOf(pa), static_cast<u32>(chunkSize(saved) / SdCard::SectorSize), pa);
-            }
-            const u64 saveUs = GetMicroSeconds() - t;
-            const u64 megabytes = (ramEnd - GuestRamStart) >> 20;
-            DEBUG(
-                "EL2: SD RAM round trip: 0x%lx-0x%lx (%lu MB): checksums in %lu us; saved in %lu us (%lu MB/s): 0x%x\n",
-                GuestRamStart, ramEnd, megabytes, checksumUs, saveUs, saveUs != 0 ? megabytes * 1'000'000ul / saveUs : 0,
-                result.GetValue()
-            );
-            if (R_FAILED(result)) {
-                DEBUG("EL2: SD RAM round trip: saving chunk %lu failed, RAM left alone\n", saved - 1);
-                return true;
-            }
-
-            // Overwritten: every word with its own address, scrambled; then out of the caches, for the card to write
-            t = GetMicroSeconds();
-            for (size_t c = 0; c < chunks; c++) {
-                SetWatchdog(5);
-                u64 *words = reinterpret_cast<u64 *>(GuestRamStart + c * RoundTripChunkSize);
-                for (size_t i = 0; i < chunkSize(c) / sizeof(u64); i++) {
-                    words[i] = reinterpret_cast<uintptr_t>(&words[i]) ^ 0x5A5AA5A5DEADBEEFul;
-                }
-            }
-            cpu::CleanInvalidateAllDataCaches();
-            const u64 scrambleUs = GetMicroSeconds() - t;
-
-            // Back from the card, a failed chunk tried once more
-            t = GetMicroSeconds();
-            size_t failed = 0;
-            for (size_t c = 0; c < chunks; c++) {
-                SetWatchdog(5);
-                const uintptr_t pa = GuestRamStart + c * RoundTripChunkSize;
-                const u32 count = static_cast<u32>(chunkSize(c) / SdCard::SectorSize);
-                if (R_FAILED(SdCard::Read(fileSectorOf(pa), count, pa)) && R_FAILED(SdCard::Read(fileSectorOf(pa), count, pa))) {
-                    failed++;
-                }
-            }
-            const u64 restoreUs = GetMicroSeconds() - t;
-            // Lines the core may have fetched meanwhile (speculatively) are stale
-            cpu::CleanInvalidateAllDataCaches();
-
-            size_t mismatches = 0, firstMismatch = 0;
-            for (size_t c = 0; c < chunks; c++) {
-                if (ChecksumRam(GuestRamStart + c * RoundTripChunkSize, chunkSize(c)) != g_roundTripChecksums[c] && mismatches++ == 0) {
-                    firstMismatch = c;
-                }
-            }
-            DEBUG(
-                "EL2: SD RAM round trip: overwritten in %lu us; restored in %lu us (%lu MB/s), %lu chunks failed; "
-                "%lu of %lu 16MB chunks differ (first at 0x%lx)\n",
-                scrambleUs, restoreUs, restoreUs != 0 ? megabytes * 1'000'000ul / restoreUs : 0, failed, mismatches, chunks,
-                mismatches != 0 ? GuestRamStart + firstMismatch * RoundTripChunkSize : 0
-            );
-            return mismatches == 0;
-        }
 
         /*
             Hot swap (see SdCard::SwapRam): an instance's RAM image, in 64KB blocks from GuestRamStart, each
@@ -3336,221 +3163,6 @@ namespace ams::hvisor::platform {
         }
         session.End();
         return result;
-    }
-
-    u32 SdCard::SetSleepEntryTestStage(u32 stage)
-    {
-        g_sleepEntryTestStage = std::min<u32>(stage, SleepEntryTestStage_RoundTripAll);
-        DEBUG("EL2: SD sleep entry test: stage %u from the next deep sleep on\n", g_sleepEntryTestStage);
-        return g_sleepEntryTestStage;
-    }
-
-    /*
-        Horizon's way to deep sleep, at its last step: the primary guest's CPU_SUSPEND, on the only core left. All of its
-        drivers have put their devices to sleep and the console is still powered: FS has put the card to sleep (sdmmc
-        PutSdCardToSleep: still powered and selected at its RCA, the controller in reset), the pinmux driver the pins in
-        their sleep configuration. Up to the stage set (SetSleepEntryTestStage):
-            - Observe: what Horizon's driver had set up (see SdCommandProxy::GetGuestSleepRegisters), the hardware's state;
-            - Bypass: SDMMC1 bypasses the SMMU, then back;
-            - Wake: also wakes the card up the way Horizon's driver does on wake, from that, the pins as on coldboot
-              (CMD13 only, no data), then puts the card back to sleep the way Horizon's driver does, and everything else
-              as it was found;
-            - Header: also reads the booted instance's swap file header (DMA), and saves the log into that file (see
-              SaveLogToSwapFile);
-            - Read: also reads sector 0 and the first 64MB, and saves the log again, before putting it back to sleep;
-            - RoundTrip256, RoundTripAll: instead of Read, saves the first 256MB of Horizon's RAM (all of it), overwrites
-              it, restores it from the card, and checks it (see RunRamRoundTrip); then saves the log again.
-        From Bypass on, under the watchdog (see SetWatchdog).
-        Nothing is written to the card but the log and the RAM image, into the swap file. Horizon finding its card (and
-        its RAM) on wake is the other half of the test.
-    */
-    void SdCard::RunSleepEntryTest()
-    {
-        ENSURE(!g_session.active);
-        const u32 stage = g_sleepEntryTestStage;
-        if (stage == SleepEntryTestStage_Off) {
-            return;
-        }
-
-        const auto registers = SdCommandProxy::GetGuestSleepRegisters();
-        const auto rca = SdCommandProxy::GetGuestRca();
-        const uintptr_t dmaWindow = GetDmaWindow();
-        const bool inReset = (reg::Read(Car() + CLK_RST_CONTROLLER_RST_DEVICES_L) & CarSdmmc1Bit) != 0;
-        DEBUG(
-            "EL2: SD sleep entry test (stage %u): sleep registers %s, RCA %s, DMA window 0x%lx, coldboot test %s, SDMMC1 %s\n",
-            stage, registers.has_value() ? "yes" : "NO", rca.has_value() ? "yes" : "NO", dmaWindow,
-            g_coldbootSectorCount != 0 ? "yes" : "NO", inReset ? "in reset" : "NOT in reset"
-        );
-        if (!registers.has_value() || !rca.has_value() || dmaWindow == 0 || g_coldbootSectorCount == 0 || !inReset) {
-            return;
-        }
-
-        // What Horizon's driver had: SDR50 and SDR104 set the controller up the same way, the clock aside (the coldboot
-        // self-test's choice decides, it's the same as Horizon's driver makes)
-        const SdCommandProxy::GuestSleepRegisters &r = *registers;
-        const u32 voltage = (r.powerControl >> 1) & 7;
-        const bool signalling1_8V = (r.hostControl2 & BIT(3)) != 0;
-        const u32 uhsMode = r.hostControl2 & 7;
-        const sdmmc::BusPower busPower = voltage == 5 ? sdmmc::BusPower_1_8V : sdmmc::BusPower_3_3V;
-        const sdmmc::BusWidth busWidth =
-            (r.hostControl & BIT(5)) != 0 ? sdmmc::BusWidth_8Bit : (r.hostControl & BIT(1)) != 0 ? sdmmc::BusWidth_4Bit : sdmmc::BusWidth_1Bit;
-        sdmmc::SpeedMode speedMode;
-        if (!signalling1_8V) {
-            speedMode = (r.hostControl & BIT(2)) != 0 ? sdmmc::SpeedMode_SdCardHighSpeed : sdmmc::SpeedMode_SdCardDefaultSpeed;
-        } else if (uhsMode == 0) {
-            speedMode = sdmmc::SpeedMode_SdCardSdr12;
-        } else {
-            speedMode = g_coldbootSpeedMode == sdmmc::SpeedMode_SdCardSdr50 ? sdmmc::SpeedMode_SdCardSdr50 : sdmmc::SpeedMode_SdCardSdr104;
-        }
-        const u8 tapValue = static_cast<u8>(r.vendorClockCntrl >> 16);
-        DEBUG(
-            "EL2: SD sleep entry test: Horizon's controller: host 0x%02x power 0x%02x clock 0x%04x host2 0x%04x "
-            "vendor clock 0x%08x tuning 0x%08x; RCA 0x%04x\n",
-            r.hostControl, r.powerControl, r.clockControl, r.hostControl2, r.vendorClockCntrl, r.vendorTuningCntrl0, *rca
-        );
-        if ((voltage != 5 && voltage != 7) || (signalling1_8V && uhsMode != 0 && uhsMode != 3)) {
-            DEBUG("EL2: SD sleep entry test: bus voltage %u / UHS mode %u not supported\n", voltage, uhsMode);
-            return;
-        }
-        DumpHardwareState("sleep entry", false);
-        if (stage == SleepEntryTestStage_Observe) {
-            return;
-        }
-
-        // Horizon's FS reaches memory through the SMMU, our buffer is physical: SDMMC1 bypasses it meanwhile
-        SetWatchdog(5);
-        ON_SCOPE_EXIT { SetWatchdog(0); };
-        constexpr uintptr_t AsidRegister = McPhysicalAddress + MC_SMMU_SDMMC1A_ASID;
-        const auto asid = sd_card_glue::AccessSecureRegister(AsidRegister);
-        if (!asid.has_value() || !sd_card_glue::AccessSecureRegister(AsidRegister, 0xFFFFFFFFu, 0).has_value()) {
-            DEBUG("EL2: SD sleep entry test: SDMMC1's ASID register is out of reach\n");
-            return;
-        }
-        DEBUG("EL2: SD sleep entry test: SDMMC1 ASID 0x%x, bypassing the SMMU\n", *asid);
-        if (stage == SleepEntryTestStage_Bypass) {
-            const bool restored = sd_card_glue::AccessSecureRegister(AsidRegister, 0xFFFFFFFFu, *asid).has_value();
-            DEBUG("EL2: SD sleep entry test: SDMMC1 ASID restored: %s\n", restored ? "yes" : "NO");
-            return;
-        }
-
-        // On its way to deep sleep, Horizon holds SDMMC1 off memory (memory controller client hot reset, as for every
-        // device it put to sleep): its DMA would never complete, and the memory controller would never be idle again
-        // for the deep sleep. Let it through meanwhile, then hold it off again once it's idle, as found.
-        constexpr uintptr_t HotResetCtrl = McPhysicalAddress + MC_CLIENT_HOTRESET_CTRL;
-        constexpr uintptr_t HotResetStatus = McPhysicalAddress + MC_CLIENT_HOTRESET_STATUS;
-        constexpr u32 Sdmmc1HotReset = BIT(29);
-        const bool heldOff = (sd_card_glue::AccessSecureRegister(HotResetCtrl).value_or(0) & Sdmmc1HotReset) != 0;
-        if (heldOff) {
-            sd_card_glue::AccessSecureRegister(HotResetCtrl, Sdmmc1HotReset, 0);
-        }
-        DEBUG(
-            "EL2: SD sleep entry test: SDMMC1 %s off memory; hot reset ctrl/status now 0x%x/0x%x\n", heldOff ? "was held" : "wasn't held",
-            sd_card_glue::AccessSecureRegister(HotResetCtrl).value_or(~0u), sd_card_glue::AccessSecureRegister(HotResetStatus).value_or(~0u)
-        );
-
-        const u64 start = GetMicroSeconds();
-        g_session = {};
-        g_session.dmaWindow = dmaWindow;
-        // Horizon's RAM cacheable for the round trip, at the speed of the card rather than of uncached accesses (the
-        // caches are dealt with, see RunRamRoundTrip; the driver does it for its buffers): first, the DMA window may be
-        // in the same 1GB
-        const bool roundTrip = stage >= SleepEntryTestStage_RoundTrip256;
-        const u64 roundTripBytes = stage == SleepEntryTestStage_RoundTrip256 ? 256ul << 20 : ~0ul;
-        if (roundTrip) {
-            MapIdentity(DramStart, GetRoundTripEnd(roundTripBytes) - DramStart, true);
-        }
-        MapIdentity(dmaWindow, bootInfo.dmaWindowSize);
-        SaveHardwareState(g_session.saved);
-        const bool pinsApplied = ApplyColdbootPins();
-        g_session.active = true;
-        g_session.cardActive = true; // Finalize puts it back to sleep whatever happens (see AwakenSleepingCard)
-        g_session.sectorCount = g_coldbootSectorCount;
-        g_session.speedMode = speedMode;
-        g_session.busWidth = busWidth;
-        g_session.rca = *rca;
-        DEBUG("EL2: SD sleep entry test: pins %s, waking the card up\n", pinsApplied ? "as on coldboot" : "LEFT AS FOUND");
-
-        u32 deviceStatus = 0;
-        Result result = sd_card_glue::AwakenSleepingCard(&deviceStatus, *rca, g_coldbootSectorCount, busPower, busWidth, speedMode, tapValue);
-        DEBUG(
-            "EL2: SD sleep entry test: woken up (%s, %u-bit, %s, tap %u) in %lu us: 0x%x, card status 0x%08x (state %u)\n",
-            GetSpeedModeName(), busWidth == sdmmc::BusWidth_4Bit ? 4 : busWidth == sdmmc::BusWidth_8Bit ? 8 : 1,
-            busPower == sdmmc::BusPower_1_8V ? "1.8V" : "3.3V", tapValue, GetMicroSeconds() - start, result.GetValue(),
-            deviceStatus, (deviceStatus >> 9) & 0xF
-        );
-        if (R_FAILED(result)) {
-            DumpHardwareState("sleep entry, wake-up failed", false);
-        }
-
-        // The booted instance's swap file header, as the boot chain wrote it this boot: then the log goes past it
-        const uintptr_t buffer = GetDmaBufferAddress();
-        std::optional<u32> logSector;
-        u32 swapFileSectorCount = 0;
-        if (stage >= SleepEntryTestStage_Header && R_SUCCEEDED(result) && HotSwap::IsAlternateImageAvailable()) {
-            const HotSwapImageHeader &image = HotSwap::GetAlternateImageHeader();
-            const auto swapFile = image.swapFiles[0];
-            if (swapFile.sectorCount > SwapFileHeader::SwapHeaderAreaSize / SectorSize) {
-                result = Read(swapFile.sector, 1, buffer);
-                const auto *header = reinterpret_cast<const volatile SwapFileHeader *>(buffer);
-                const bool matches = header->magic == SwapFileHeader::Magic && header->role == 0 &&
-                                     header->nonce == image.swapNonce && header->sectorCount == swapFile.sectorCount;
-                DEBUG("EL2: SD sleep entry test: swap file header: 0x%x, %s\n", result.GetValue(), matches ? "matches" : "MISMATCH");
-                if (R_SUCCEEDED(result) && matches) {
-                    logSector = swapFile.sector;
-                    swapFileSectorCount = swapFile.sectorCount;
-                    const Result saved = SaveLogToSwapFile(*logSector, buffer);
-                    DEBUG("EL2: SD sleep entry test: log saved into the swap file: 0x%x\n", saved.GetValue());
-                }
-            }
-        }
-
-        if (roundTrip && logSector.has_value()) {
-            // Once: minutes of a black screen on every sleep (the wake screen's own timeout included) look like a hang
-            g_sleepEntryTestStage = SleepEntryTestStage_Off;
-            const bool intact = RunRamRoundTrip(*logSector, swapFileSectorCount, roundTripBytes);
-            DEBUG("EL2: SD sleep entry test: Horizon's RAM %s; test off until set again\n", intact ? "as it was" : "NOT RESTORED, Horizon will crash");
-            static_cast<void>(SaveLogToSwapFile(*logSector, buffer));
-        }
-
-        if (stage == SleepEntryTestStage_Read && R_SUCCEEDED(result)) {
-            u32 sector0Crc = 0, done = 0;
-            u64 readUs = 0;
-            result = Read(0, 1, buffer);
-            if (R_SUCCEEDED(result)) {
-                sector0Crc = Crc32(reinterpret_cast<const volatile u8 *>(buffer), SectorSize);
-                const u64 readStart = GetMicroSeconds();
-                for (; done < SelfTestTransfers && R_SUCCEEDED(result); done++) {
-                    result = Read(done * SelfTestTransferSectors, SelfTestTransferSectors, buffer);
-                }
-                readUs = GetMicroSeconds() - readStart;
-                if (R_FAILED(result)) {
-                    done--;
-                }
-            }
-            const u64 rate = readUs != 0 ? done * 100ul * 1'000'000ul / readUs : 0; // hundredths of MB/s
-            DEBUG(
-                "EL2: SD sleep entry test: 0x%x; sector 0 CRC32 0x%08x (coldboot: 0x%08x); read %u MB in %lu us (%lu.%02lu MB/s)\n",
-                result.GetValue(), sector0Crc, g_selfTestSector0Crc, done, readUs, rate / 100, rate % 100
-            );
-            if (logSector.has_value()) {
-                DEBUG("EL2: SD sleep entry test: putting the card back to sleep next\n");
-                static_cast<void>(SaveLogToSwapFile(*logSector, buffer));
-            }
-        }
-
-        FinalizeImpl(FinalState::Selected);
-        sd_card_glue::AccessSecureRegister(AsidRegister, 0xFFFFFFFFu, *asid);
-        bool heldOffAgain = !heldOff;
-        if (heldOff) {
-            sd_card_glue::AccessSecureRegister(HotResetCtrl, Sdmmc1HotReset, Sdmmc1HotReset);
-            for (const u64 holdStart = GetMicroSeconds(); !heldOffAgain && GetMicroSeconds() - holdStart < 100'000;) {
-                heldOffAgain = (sd_card_glue::AccessSecureRegister(HotResetStatus).value_or(0) & Sdmmc1HotReset) != 0;
-            }
-        }
-        DEBUG(
-            "EL2: SD sleep entry test: card back to sleep, SDMMC1 ASID restored, held off memory again: %s; %lu us in all\n",
-            heldOffAgain ? "yes" : "NO", GetMicroSeconds() - start
-        );
     }
 
 #endif

@@ -26,7 +26,7 @@
 /*
     The SD card (SDMMC1), for the hypervisor's own use while all of Horizon is asleep: on the boot core, the
     other cores off, interrupts masked, before the primary guest resumes from deep sleep (SC7), or at the last step on
-    its way there (see RunSleepEntryTest). This is Atmosphère's sdmmc driver (libvapours), as fusee and exosphere use it:
+    its way there (see HotSwap). This is Atmosphère's sdmmc driver (libvapours), as fusee and exosphere use it:
     polling, no OS, UHS-I (SDR104 at best).
 
     DMA: the controller is given the buffer's address as is (no SMMU: it is off and SDMMC1 bypasses it until
@@ -109,31 +109,6 @@ namespace ams::hvisor::platform {
 
             // Boot core: logs the state of the card's supplies, pins, clocks and controller, changing nothing
             static void LogHardwareState(const char *when);
-
-            // Any core, from a trap of the primary guest's: reads the card as Horizon has it, Horizon stopped meanwhile.
-            // Read only. Returns a LiveTestResult (see the .cpp).
-            static u64 RunLiveTest();
-
-            // The same, writing a pattern into the booted instance's swap file and reading it back. LiveTestResult.
-            static u64 RunLiveWriteTest();
-
-            // The only core left, in the primary guest's CPU_SUSPEND for deep sleep: wakes the card Horizon put to sleep,
-            // reads it, puts it back to sleep, as far as the stage set says (off until then). See the .cpp.
-            static void RunSleepEntryTest();
-
-            enum SleepEntryTestStage : u32 {
-                SleepEntryTestStage_Off     = 0,
-                SleepEntryTestStage_Observe = 1,
-                SleepEntryTestStage_Bypass  = 2,
-                SleepEntryTestStage_Wake    = 3,
-                SleepEntryTestStage_Header  = 4,
-                SleepEntryTestStage_Read    = 5,
-                SleepEntryTestStage_RoundTrip256 = 6,
-                SleepEntryTestStage_RoundTripAll = 7,
-            };
-
-            // From the next deep sleep on; returns the stage set (at most SleepEntryTestStage_RoundTripAll)
-            static u32 SetSleepEntryTestStage(u32 stage);
 
             // Any core, Horizon stopped: initializes the card from scratch (power cycle included) and saves our log
             // into the booted instance's swap file (see SaveLogToSwapFile), then powers the card off. For when the
